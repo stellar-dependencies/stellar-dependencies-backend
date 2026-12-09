@@ -81,3 +81,33 @@ test('/api/scan maps bad input to 4xx errors', async () => {
     }
   });
 });
+
+test('scan requests are rate limited per client with Retry-After', async () => {
+  await withServer({ RATE_LIMIT_MAX: '2' }, upstream(), async (base) => {
+    const spoof = (ip) => ({ headers: { 'X-Forwarded-For': ip } });
+    assert.strictEqual((await fetch(`${base}/api/scan?repo=acme/app`, spoof('1.1.1.1'))).status, 200);
+    assert.strictEqual((await fetch(`${base}/api/scan?repo=acme/app`, spoof('2.2.2.2'))).status, 200);
+    const limited = await fetch(`${base}/api/scan?repo=acme/app`, spoof('3.3.3.3'));
+    assert.strictEqual(limited.status, 429, 'X-Forwarded-For must not reset the limit');
+    assert.ok(Number(limited.headers.get('retry-after')) >= 1);
+    assert.strictEqual((await limited.json()).error, 'rate_limited');
+
+    assert.strictEqual((await fetch(`${base}/healthz`)).status, 200, 'health checks are exempt');
+    assert.strictEqual((await fetch(`${base}/nope`)).status, 404, 'unknown routes are not limited');
+  });
+});
+
+test('GitHub rate limits surface as 503 with Retry-After', async () => {
+  const limited = fakeFetch([[
+    'api.github.com',
+    jsonResponse(403, { message: 'API rate limit exceeded' }, { 'x-ratelimit-remaining': '0', 'retry-after': '42' }),
+  ]]);
+  await withServer({}, limited, async (base) => {
+    const res = await fetch(`${base}/api/scan?repo=acme/app`);
+    assert.strictEqual(res.status, 503);
+    assert.strictEqual(res.headers.get('retry-after'), '42');
+    const body = await res.json();
+    assert.strictEqual(body.error, 'github_rate_limited');
+    assert.match(body.message, /GITHUB_TOKEN/);
+  });
+});
