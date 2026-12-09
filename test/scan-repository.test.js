@@ -131,3 +131,28 @@ test('scanRepository aggregates and deduplicates workspace dependencies', async 
   assert.strictEqual(report.workspaces.failed.length, 1);
   assert.strictEqual(report.workspaces.truncated, false);
 });
+
+test('transitive scanning is opt-in, deduplicated and depth-limited', async () => {
+  const graph = { a: { b: '1', c: '1' }, b: { c: '1', d: '1' }, c: {}, d: { e: '1' }, e: {} };
+  const fetchImpl = fakeFetch([
+    [/contents\/package\.json/, githubFile({ dependencies: { a: '^1.0.0' } })],
+    [/registry\.npmjs\.org\/(\w)\/latest/, (url) => {
+      const name = /registry\.npmjs\.org\/(\w)\/latest/.exec(url)[1];
+      return jsonResponse(200, { version: '1.0.0', dependencies: graph[name] });
+    }],
+  ]);
+
+  const plain = await scanRepository('acme/app', { token: 't', fetchImpl });
+  assert.strictEqual(plain.transitive, null);
+
+  const report = await scanRepository('acme/app', { token: 't', fetchImpl, transitive: true, maxDepth: 2 });
+  assert.deepStrictEqual(
+    report.transitive.packages.map((p) => [p.name, p.depth]),
+    [['b', 1], ['c', 1], ['d', 2]]
+  );
+  assert.strictEqual(report.transitive.maxDepth, 2);
+
+  const capped = await scanRepository('acme/app', { token: 't', fetchImpl, transitive: true, maxPackages: 1 });
+  assert.strictEqual(capped.transitive.packages.length, 1);
+  assert.strictEqual(capped.transitive.truncated, true);
+});
