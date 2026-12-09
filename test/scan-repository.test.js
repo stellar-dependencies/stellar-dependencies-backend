@@ -107,3 +107,27 @@ test('scanRepository reports a missing manifest distinctly', async () => {
     (err) => err.code === 'MANIFEST_NOT_FOUND' && /No package\.json found in acme\/app/.test(err.message)
   );
 });
+
+test('scanRepository aggregates and deduplicates workspace dependencies', async () => {
+  const fetchImpl = fakeFetch([
+    [/contents\/package\.json/, githubFile({ workspaces: ['packages/*'], dependencies: { shared: '^1.0.0' } })],
+    [/git\/trees\/HEAD/, jsonResponse(200, {
+      tree: [
+        { path: 'package.json', type: 'blob' },
+        { path: 'packages/a/package.json', type: 'blob' },
+        { path: 'packages/b/package.json', type: 'blob' },
+      ],
+    })],
+    [/contents\/packages\/a\/package\.json/, githubFile({ dependencies: { shared: '^1.1.0', left: '1.0.0' } })],
+    [/contents\/packages\/b\/package\.json/, githubFile('{broken')],
+    ['registry.npmjs.org/', jsonResponse(200, { version: '1.0.0' })],
+  ]);
+  const report = await scanRepository('acme/mono', { token: 't', fetchImpl });
+  assert.deepStrictEqual(report.packages.map((p) => [p.name, p.spec]), [
+    ['shared', '^1.0.0'],
+    ['left', '1.0.0'],
+  ]);
+  assert.deepStrictEqual(report.workspaces.manifests, ['packages/a/package.json']);
+  assert.strictEqual(report.workspaces.failed.length, 1);
+  assert.strictEqual(report.workspaces.truncated, false);
+});
