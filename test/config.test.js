@@ -31,7 +31,7 @@ function withEnv(overrides, fn) {
 
 const LIMIT_KEYS = [
   'REQUEST_TIMEOUT_MS',
-  'RESPONSE_SIZE_LIMIT_BYTES',
+  'MAX_RESPONSE_BYTES',
   'LOOKUP_CONCURRENCY',
   'LOG_LEVEL',
 ];
@@ -49,8 +49,8 @@ test('loadConfig returns safe defaults when env vars are absent', () => {
     const config = loadConfig();
     assert.strictEqual(typeof config.requestTimeoutMs, 'number');
     assert.ok(config.requestTimeoutMs > 0);
-    assert.strictEqual(typeof config.responseSizeLimitBytes, 'number');
-    assert.ok(config.responseSizeLimitBytes > 0);
+    assert.strictEqual(typeof config.maxResponseBytes, 'number');
+    assert.ok(config.maxResponseBytes > 0);
     assert.strictEqual(typeof config.lookupConcurrency, 'number');
     assert.ok(config.lookupConcurrency > 0);
     assert.strictEqual(typeof config.logLevel, 'string');
@@ -62,14 +62,14 @@ test('loadConfig accepts valid overrides', () => {
   withEnv(
     {
       REQUEST_TIMEOUT_MS: '15000',
-      RESPONSE_SIZE_LIMIT_BYTES: '1048576',
+      MAX_RESPONSE_BYTES: '1048576',
       LOOKUP_CONCURRENCY: '3',
       LOG_LEVEL: 'debug',
     },
     () => {
       const config = loadConfig();
       assert.strictEqual(config.requestTimeoutMs, 15000);
-      assert.strictEqual(config.responseSizeLimitBytes, 1048576);
+      assert.strictEqual(config.maxResponseBytes, 1048576);
       assert.strictEqual(config.lookupConcurrency, 3);
       assert.strictEqual(config.logLevel, 'debug');
     }
@@ -80,7 +80,7 @@ test('loadConfig rejects non-numeric values', () => {
   withEnv({ ...clearLimits(), REQUEST_TIMEOUT_MS: 'abc' }, () => {
     assert.throws(() => loadConfig());
   });
-  withEnv({ ...clearLimits(), RESPONSE_SIZE_LIMIT_BYTES: '12kb' }, () => {
+  withEnv({ ...clearLimits(), MAX_RESPONSE_BYTES: '12kb' }, () => {
     assert.throws(() => loadConfig());
   });
   withEnv({ ...clearLimits(), LOOKUP_CONCURRENCY: 'many' }, () => {
@@ -92,7 +92,7 @@ test('loadConfig rejects zero values', () => {
   withEnv({ ...clearLimits(), REQUEST_TIMEOUT_MS: '0' }, () => {
     assert.throws(() => loadConfig());
   });
-  withEnv({ ...clearLimits(), RESPONSE_SIZE_LIMIT_BYTES: '0' }, () => {
+  withEnv({ ...clearLimits(), MAX_RESPONSE_BYTES: '0' }, () => {
     assert.throws(() => loadConfig());
   });
   withEnv({ ...clearLimits(), LOOKUP_CONCURRENCY: '0' }, () => {
@@ -104,7 +104,7 @@ test('loadConfig rejects negative values', () => {
   withEnv({ ...clearLimits(), REQUEST_TIMEOUT_MS: '-1' }, () => {
     assert.throws(() => loadConfig());
   });
-  withEnv({ ...clearLimits(), RESPONSE_SIZE_LIMIT_BYTES: '-100' }, () => {
+  withEnv({ ...clearLimits(), MAX_RESPONSE_BYTES: '-100' }, () => {
     assert.throws(() => loadConfig());
   });
   withEnv({ ...clearLimits(), LOOKUP_CONCURRENCY: '-2' }, () => {
@@ -116,7 +116,7 @@ test('loadConfig rejects out-of-range values', () => {
   withEnv({ ...clearLimits(), REQUEST_TIMEOUT_MS: '999999999999' }, () => {
     assert.throws(() => loadConfig());
   });
-  withEnv({ ...clearLimits(), RESPONSE_SIZE_LIMIT_BYTES: '999999999999999' }, () => {
+  withEnv({ ...clearLimits(), MAX_RESPONSE_BYTES: '999999999999999' }, () => {
     assert.throws(() => loadConfig());
   });
   withEnv({ ...clearLimits(), LOOKUP_CONCURRENCY: '100000' }, () => {
