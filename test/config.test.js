@@ -129,3 +129,10 @@ test('loadConfig rejects unknown LOG_LEVEL', () => {
     assert.throws(() => loadConfig());
   });
 });
+test('TRUST_PROXY defaults to false and accepts boolean strings', () => {
+  assert.strictEqual(loadConfig({}).trustProxy, false);
+  assert.strictEqual(loadConfig({ TRUST_PROXY: 'true' }).trustProxy, true);
+  assert.strictEqual(loadConfig({ TRUST_PROXY: '1' }).trustProxy, true);
+  assert.strictEqual(loadConfig({ TRUST_PROXY: 'false' }).trustProxy, false);
+  assert.throws(() => loadConfig({ TRUST_PROXY: 'maybe' }), /TRUST_PROXY/);
+});
