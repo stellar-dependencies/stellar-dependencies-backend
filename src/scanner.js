@@ -124,38 +124,45 @@ function parseRepositoryUrl(input) {
 }
 
 /**
- * Validate a manifest path within a repository. Rejects absolute paths,
- * '../' traversal, encoded characters and empty segments.
+ * Validate a manifest path within a repository without throwing. Rejects
+ * absolute paths (POSIX, Windows and UNC), backslashes, percent-encoding,
+ * whitespace, control characters and empty, "." or ".." segments.
+ *
+ * @param {unknown} input
+ * @returns {{ok: true, path: string} | {ok: false, error: string}}
  */
 function validateManifestPath(input) {
+  const fail = (error) => ({ ok: false, error });
+
   if (typeof input !== 'string' || input.length === 0) {
-    throw new Error('Manifest path must be a non-empty string');
+    return fail('Manifest path must be a non-empty string');
   }
-
-  if (/%[0-9a-fA-F]{2}/.test(input)) {
-    throw new Error('Manifest path must not contain encoded characters');
+  if (input.length > 1024) {
+    return fail('Manifest path is too long');
   }
-
-  if (input.startsWith('/') || input.startsWith('\\')) {
-    throw new Error('Manifest path must be relative');
+  if (/%[0-9a-fA-F]{2}/.test(input) || input.includes('%')) {
+    return fail('Manifest path must not contain encoded characters');
   }
-
-  if (/^[A-Za-z]:[\\/]/.test(input)) {
-    throw new Error('Manifest path must not be an absolute Windows path');
+  if (/[\s\u0000-\u001f\u007f]/.test(input)) {
+    return fail('Manifest path must not contain whitespace or control characters');
   }
-
+  if (input.startsWith('/')) {
+    return fail('Manifest path must be relative');
+  }
+  if (/^[A-Za-z]:/.test(input)) {
+    return fail('Manifest path must not be an absolute Windows path');
+  }
   if (input.includes('\\')) {
-    throw new Error('Manifest path must use forward slashes');
+    return fail('Manifest path must use forward slashes');
   }
 
-  const segments = input.split('/');
-  for (const segment of segments) {
+  for (const segment of input.split('/')) {
     if (segment === '' || segment === '.' || segment === '..') {
-      throw new Error('Manifest path must not contain empty, "." or ".." segments');
+      return fail('Manifest path must not contain empty, "." or ".." segments');
     }
   }
 
-  return input;
+  return { ok: true, path: input };
 }
 
 /**
