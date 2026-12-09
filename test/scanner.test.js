@@ -136,3 +136,12 @@ test('parseManifest ignores non-string dependency specs', () => {
   const parsed = parseManifest({ dependencies: { ok: '1.0.0', bad: 5, worse: null } });
   assert.deepStrictEqual(parsed.dependencies, { ok: '1.0.0' });
 });
+
+test('parseRepositoryUrl returns owner and repo, stripping .git', () => {
+  assert.deepStrictEqual(parseRepositoryUrl('https://github.com/acme/widgets.git'), {
+    owner: 'acme',
+    repo: 'widgets',
+  });
+  assert.throws(() => parseRepositoryUrl('https://github.com:443/acme/widgets'), /port/);
+  assert.throws(() => parseRepositoryUrl('https://github.com/acme/w/../../x'), /segments/);
+});
