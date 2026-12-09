@@ -90,6 +90,90 @@ npm run check   # JavaScript syntax checks
 - Node HTTP server, automated tests, Dockerfile, MIT license, contribution and security guidance. Report vulnerabilities through the private channel described in `SECURITY.md`.
 - `GET /healthz` liveness endpoint: returns `200` with a small JSON body, makes no upstream calls and is exempt from rate limiting. Suitable for a Docker `HEALTHCHECK` or Kubernetes liveness/readiness probes; see `docs/DEPLOYMENT.md`.
 
+## API reference
+
+All responses are JSON and carry an `X-Request-Id` header. Send your own `X-Request-Id` (letters, digits, `.`, `_`, `-`, up to 128 characters) to correlate with server logs.
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| `GET`, `HEAD` | `/healthz` | Liveness probe. No upstream calls, not rate limited. |
+| `GET` | `/api/scan` | Scan a repository, options in the query string. |
+| `POST` | `/api/scan` | Scan a repository, options in a JSON body (`Content-Type: application/json` required). |
+
+`POST /scan` is kept as an alias of `POST /api/scan`. Every other path returns `404 {"error":"not_found"}`.
+
+### Scan options
+
+| Query parameter | JSON field | Default | Meaning |
+| --- | --- | --- | --- |
+| `repo` | `repository` | required | `https://github.com/owner/name` or `owner/name` |
+| `path` | `manifestPath` | `package.json` | Relative path to a `package.json`, e.g. `packages/web/package.json` |
+| `ref` | `ref` | default branch | Branch, tag or commit SHA |
+| `dev` | `includeDevDependencies` | `false` | Include `devDependencies` |
+| `peers` | `includePeerDependencies` | `false` | Include `peerDependencies` |
+| `transitive` | `transitive` | `false` | Also walk transitive dependencies |
+| `depth` | `maxDepth` | `3` | Transitive depth, 1–5 |
+| `maxPackages` | `maxPackages` | `100` | Transitive package cap, 1–500 |
+
+Query flags accept `true`, `1` or `yes`.
+
+```sh
+curl "http://127.0.0.1:3000/api/scan?repo=owner/name&path=packages/web/package.json&dev=true"
+
+curl -X POST http://127.0.0.1:3000/api/scan \
+  -H 'Content-Type: application/json' \
+  -d '{"repository":"https://github.com/owner/name","ref":"v1.2.0","transitive":true,"maxDepth":2}'
+```
+
+### Report shape
+
+```json
+{
+  "repository": { "owner": "owner", "repo": "name", "url": "https://github.com/owner/name", "ref": null, "manifestPath": "package.json" },
+  "generatedAt": "2026-01-01T00:00:00.000Z",
+  "lockfileFound": true,
+  "workspaces": null,
+  "summary": { "total": 3, "resolved": 1, "failed": 1, "unsupported": 1 },
+  "packages": [
+    {
+      "name": "lodash",
+      "spec": "^4.17.0",
+      "type": "dependencies",
+      "installedVersion": "4.17.21",
+      "latestVersion": "4.17.21",
+      "license": "MIT",
+      "repositoryUrl": "https://github.com/lodash/lodash",
+      "maintainers": ["jdalton"]
+    },
+    { "name": "gone", "spec": "^1.0.0", "type": "dependencies", "installedVersion": "unknown", "error": "Package gone was not found on npm" }
+  ],
+  "unsupported": [
+    { "name": "local", "spec": "file:../local", "type": "dependencies", "reason": "local_path" }
+  ],
+  "transitive": null
+}
+```
+
+- `installedVersion` is `"unknown"` when no lockfile lists the package.
+- A package whose npm lookup failed has an `error` field instead of metadata; the rest of the scan still completes.
+- `workspaces` is set when the root manifest declares workspaces: `{ patterns, manifests, failed, truncated }`.
+- `transitive` is set when requested: `{ maxDepth, maxPackages, truncated, packages: [{ name, depth, latestVersion, license, repositoryUrl, maintainers }] }`.
+
+### Errors
+
+Errors look like `{ "error": "<code>", "message": "<human-readable>" }`.
+
+| Status | `error` | When |
+| --- | --- | --- |
+| 400 | `missing_repository`, `invalid_input`, `invalid_json` | Missing or invalid repository, path, ref or body |
+| 404 | `manifest_not_found`, `repository_not_found` | No manifest at that path/ref, or no such repository |
+| 405 | `method_not_allowed` | Method other than `GET`/`POST` on `/api/scan` |
+| 413 | `payload_too_large` | JSON body over 16 KiB |
+| 415 | `unsupported_media_type` | `POST` without `Content-Type: application/json` |
+| 429 | `rate_limited` | Client exceeded `RATE_LIMIT_MAX`; see `Retry-After` |
+| 502 | `upstream_error` | GitHub or npm failed or timed out |
+| 503 | `github_rate_limited` | GitHub quota exhausted; see `Retry-After` and `resetAt` |
+
 ## Scanning a specific ref
 
 By default manifests are fetched from the repository's default branch. Pass an optional `ref` (branch, tag or commit SHA) to scan a different revision:
