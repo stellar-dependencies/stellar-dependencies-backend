@@ -359,19 +359,36 @@ function main() {
   const logger = createLogger({ level: config.logLevel });
   const server = createServer(config, logger);
 
-  const host = process.env.HOST || '0.0.0.0';
-
-  server.listen(config.port, host, () => {
-    logger.info('server_started', { port: config.port, host });
+  server.listen(config.port, config.host, () => {
+    logger.info('server_started', {
+      host: config.host,
+      port: config.port,
+      githubAuth: config.githubToken ? 'enabled' : 'disabled',
+      allowedOrigins: [...config.allowedOrigins],
+      trustProxy: config.trustProxy,
+    });
   });
 
   const shutdown = (signal) => {
     logger.info('server_stopping', { signal });
     server.close(() => process.exit(0));
+    // Do not hang on keep-alive sockets during shutdown.
+    if (typeof server.closeIdleConnections === 'function') server.closeIdleConnections();
+    setTimeout(() => process.exit(0), 5000).unref();
   };
 
   process.on('SIGINT', () => shutdown('SIGINT'));
   process.on('SIGTERM', () => shutdown('SIGTERM'));
+}
+
+/**
+ * Create a server from the environment and start listening. Accepts the same
+ * arguments as http.Server#listen and returns the server.
+ */
+function listen(...args) {
+  const config = loadConfig(process.env);
+  const server = createServer(config, createLogger({ level: config.logLevel }));
+  return server.listen(...args);
 }
 
 if (require.main === module) {
@@ -382,7 +399,7 @@ module.exports = {
   createServer,
   handleRequest,
   main,
-  server: createServer,
+  listen,
   applyCorsHeaders,
   applySecurityHeaders,
   scanInputFromQuery,
