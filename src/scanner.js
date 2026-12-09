@@ -4,6 +4,7 @@ const fs = require('fs');
 const path = require('path');
 
 const { DEFAULTS } = require('./config');
+const { classifyReason } = require('./reasons');
 
 const DEFAULT_MAX_DEPTH = 3;
 const DEFAULT_MAX_PACKAGES = 100;
@@ -531,6 +532,34 @@ function buildReport(parsed, options = {}) {
   return report;
 }
 
+// npm package names: optional @scope/, lowercase URL-safe characters.
+const NPM_NAME_PATTERN = /^(?:@[a-z0-9][a-z0-9._~-]*\/)?[a-z0-9][a-z0-9._~-]*$/;
+
+/**
+ * Decide whether a dependency can be looked up on the npm registry.
+ * Registry specs are semver ranges, exact versions and dist-tags. Anything
+ * else (aliases, workspace links, paths, Git, tarball URLs) is unsupported
+ * and carries a reason code from src/reasons.js.
+ *
+ * @param {string} name
+ * @param {string} spec
+ * @returns {{supported: true} | {supported: false, reason: string}}
+ */
+function classifySpec(name, spec) {
+  if (typeof name !== 'string' || !NPM_NAME_PATTERN.test(name) || name.length > 214) {
+    return { supported: false, reason: 'unknown' };
+  }
+  const value = typeof spec === 'string' ? spec.trim() : '';
+  if (value === '' || value === '*' || value === 'latest') {
+    return { supported: true };
+  }
+  // Registry ranges never contain ':' or '/', and never start with '.' or '~/'.
+  if (!/[:/\\]/.test(value) && !/^\.|^~\//.test(value)) {
+    return { supported: true };
+  }
+  return { supported: false, reason: classifyReason(value) };
+}
+
 module.exports = {
   ALLOWED_HOSTS,
   GITHUB_HOST,
@@ -555,4 +584,5 @@ module.exports = {
   scanManifest,
   parseManifest,
   buildReport,
+  classifySpec,
 };

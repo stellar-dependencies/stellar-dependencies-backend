@@ -145,3 +145,17 @@ test('parseRepositoryUrl returns owner and repo, stripping .git', () => {
   assert.throws(() => parseRepositoryUrl('https://github.com:443/acme/widgets'), /port/);
   assert.throws(() => parseRepositoryUrl('https://github.com/acme/w/../../x'), /segments/);
 });
+
+test('classifySpec separates registry specs from unsupported ones', () => {
+  const { classifySpec } = require('../src/scanner');
+  for (const spec of ['^1.2.3', '~1.0', '1.0.0', '>=2 <3', '1.x || 2.x', '*', '', 'latest', 'next']) {
+    assert.deepStrictEqual(classifySpec('pkg', spec), { supported: true }, spec);
+  }
+  assert.deepStrictEqual(classifySpec('@scope/pkg', '^1.0.0'), { supported: true });
+  assert.deepStrictEqual(classifySpec('a', 'npm:b@^1'), { supported: false, reason: 'npm_alias' });
+  assert.deepStrictEqual(classifySpec('a', 'workspace:*'), { supported: false, reason: 'workspace_link' });
+  assert.deepStrictEqual(classifySpec('a', 'file:../a'), { supported: false, reason: 'local_path' });
+  assert.deepStrictEqual(classifySpec('a', 'github:o/r'), { supported: false, reason: 'git_dependency' });
+  assert.deepStrictEqual(classifySpec('a', 'https://x.test/a.tgz'), { supported: false, reason: 'unknown' });
+  assert.deepStrictEqual(classifySpec('Bad Name', '1.0.0'), { supported: false, reason: 'unknown' });
+});
