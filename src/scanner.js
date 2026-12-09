@@ -3,7 +3,7 @@
 const fs = require('fs');
 const path = require('path');
 
-const config = require('./config');
+const { DEFAULTS } = require('./config');
 
 const DEFAULT_MAX_DEPTH = 3;
 const DEFAULT_MAX_PACKAGES = 100;
@@ -155,9 +155,9 @@ async function fetchWithLimits(urlString, options = {}) {
     throw new Error(`Refusing to contact disallowed host: ${url.hostname}`);
   }
 
-  const timeoutMs = options.timeoutMs != null ? options.timeoutMs : config.requestTimeoutMs;
+  const timeoutMs = options.timeoutMs != null ? options.timeoutMs : DEFAULTS.REQUEST_TIMEOUT_MS;
   const maxResponseBytes =
-    options.maxResponseBytes != null ? options.maxResponseBytes : config.maxResponseBytes;
+    options.maxResponseBytes != null ? options.maxResponseBytes : DEFAULTS.MAX_RESPONSE_BYTES;
 
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -218,7 +218,7 @@ async function fetchWithLimits(urlString, options = {}) {
  * Run tasks with bounded concurrency using the configured lookup concurrency.
  */
 async function mapWithConcurrency(items, worker, concurrency) {
-  const limit = concurrency != null ? concurrency : config.lookupConcurrency;
+  const limit = concurrency != null ? concurrency : DEFAULTS.LOOKUP_CONCURRENCY;
   const results = new Array(items.length);
   let index = 0;
 
