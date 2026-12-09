@@ -136,3 +136,18 @@ test('TRUST_PROXY defaults to false and accepts boolean strings', () => {
   assert.strictEqual(loadConfig({ TRUST_PROXY: 'false' }).trustProxy, false);
   assert.throws(() => loadConfig({ TRUST_PROXY: 'maybe' }), /TRUST_PROXY/);
 });
+
+test('ALLOWED_ORIGINS is parsed into a set of exact origins', () => {
+  const config = loadConfig({
+    ALLOWED_ORIGINS: ' https://app.example.com , http://localhost:5173/ ,,',
+  });
+  assert.deepStrictEqual(
+    [...config.allowedOrigins],
+    ['https://app.example.com', 'http://localhost:5173']
+  );
+  assert.strictEqual(loadConfig({}).allowedOrigins.size, 0);
+});
+
+test('ALLOWED_ORIGINS rejects a wildcard', () => {
+  assert.throws(() => loadConfig({ ALLOWED_ORIGINS: '*' }), /wildcard/);
+});
