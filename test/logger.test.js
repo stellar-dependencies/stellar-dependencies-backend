@@ -58,3 +58,22 @@ test('LOG_LEVEL filtering suppresses lower-level lines', () => {
   const levels = lines.map((line) => JSON.parse(line).level);
   assert.deepStrictEqual(levels, ['warn', 'error']);
 });
+test('redact masks nested secrets and drops authorization keys', () => {
+  const { lines, stream } = captureStream();
+  const logger = createLogger({ level: 'debug', stream });
+
+  logger.info('upstream', {
+    headers: { Authorization: 'Bearer abc', 'user-agent': 'x' },
+    nested: { githubToken: 'ghp_secret', password: 'p', ok: 1 },
+    list: [{ apiSecret: 's' }],
+  });
+
+  const parsed = JSON.parse(lines[0]);
+  assert.deepStrictEqual(parsed.headers, { 'user-agent': 'x' });
+  assert.deepStrictEqual(parsed.nested, {
+    githubToken: '[REDACTED]',
+    password: '[REDACTED]',
+    ok: 1,
+  });
+  assert.deepStrictEqual(parsed.list, [{ apiSecret: '[REDACTED]' }]);
+});
