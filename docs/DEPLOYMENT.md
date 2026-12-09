@@ -248,7 +248,7 @@ The frontend is deployed separately from the API. For instructions on building a
 When you deploy the frontend, make sure:
 
 1. The frontend is configured with this API's public base URL (e.g. `https://api.example.com`).
-2. The frontend's origin is listed in this API's `CORS_ORIGINS`.
+2. The frontend's origin is listed in this API's `ALLOWED_ORIGINS`.
 
 ---
 
@@ -264,8 +264,10 @@ When you deploy the frontend, make sure:
 
 | Symptom | Likely cause | Fix |
 | --- | --- | --- |
-| Browser requests blocked with a CORS error | Frontend origin not in `CORS_ORIGINS` | Add the exact frontend origin (scheme + host + port) to `CORS_ORIGINS`. |
+| Browser requests blocked with a CORS error | Frontend origin not in `ALLOWED_ORIGINS` | Add the exact frontend origin (scheme + host + port) to `ALLOWED_ORIGINS`. |
 | Rate limiting triggers for all clients at once | `TRUST_PROXY` not set behind a proxy | Set `TRUST_PROXY=true` and ensure the proxy forwards `X-Forwarded-For`. |
 | API unreachable from outside the container | Bound to `127.0.0.1` inside the container | Set `HOST=0.0.0.0`. |
 | Wrong scheme/IP in logs or generated URLs | Forwarded headers not set or not trusted | Configure the proxy to send `X-Forwarded-*` and set `TRUST_PROXY`. |
 | GitHub requests rate-limited | No `GITHUB_TOKEN` | Provide a `GITHUB_TOKEN` to raise limits. |
+| Scans fail with `503 github_rate_limited` | Unauthenticated GitHub quota exhausted | Set `GITHUB_TOKEN`; the response's `Retry-After` and `resetAt` say when the quota resets. |
+| Server exits at startup with `invalid_configuration` | An environment value is malformed or out of range | Read the `error` field; it names the variable and the accepted range. |
