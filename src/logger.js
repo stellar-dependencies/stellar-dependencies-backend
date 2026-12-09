@@ -20,23 +20,6 @@ function resolveLevel(value) {
   return Object.prototype.hasOwnProperty.call(LEVELS, normalized) ? normalized : 'info';
 }
 
-let currentLevel = resolveLevel(process.env.LOG_LEVEL);
-
-function getLevel() {
-  return currentLevel;
-}
-
-function setLevel(value) {
-  currentLevel = resolveLevel(value);
-  return currentLevel;
-}
-
-function isEnabled(level) {
-  const threshold = LEVELS[currentLevel] || LEVELS.info;
-  const target = LEVELS[level] || LEVELS.info;
-  return target >= threshold;
-}
-
 /**
  * Recursively redact sensitive values from a value.
  * Keys matching SENSITIVE_KEY_PATTERN have their values replaced with '[REDACTED]'.
@@ -96,11 +79,7 @@ function redact(value, seen) {
   return result;
 }
 
-function write(level, message, meta) {
-  if (!isEnabled(level)) {
-    return;
-  }
-
+function buildLine(level, message, meta) {
   const entry = {
     timestamp: new Date().toISOString(),
     level,
@@ -116,31 +95,50 @@ function write(level, message, meta) {
     }
   }
 
-  let line;
   try {
-    line = JSON.stringify(entry);
+    return JSON.stringify(entry);
   } catch (err) {
-    line = JSON.stringify({
-      timestamp: new Date().toISOString(),
+    return JSON.stringify({
+      timestamp: entry.timestamp,
       level,
       message: entry.message,
       logError: 'Failed to serialize log entry',
     });
   }
-
-  process.stdout.write(`${line}\n`);
 }
 
-const logger = {
-  debug: (message, meta) => write('debug', message, meta),
-  info: (message, meta) => write('info', message, meta),
-  warn: (message, meta) => write('warn', message, meta),
-  error: (message, meta) => write('error', message, meta),
-  getLevel,
-  setLevel,
-  isEnabled,
-  redact,
-};
+/**
+ * Create a structured JSON logger writing one line per entry.
+ * @param {object} [options]
+ * @param {string} [options.level] Minimum level: debug, info, warn or error.
+ * @param {{write: Function}} [options.stream] Destination (default stdout).
+ */
+function createLogger(options = {}) {
+  let level = resolveLevel(options.level);
+  const stream = options.stream || process.stdout;
+
+  const enabled = (target) => (LEVELS[target] || LEVELS.info) >= LEVELS[level];
+  const log = (target, message, meta) => {
+    if (!enabled(target)) return;
+    stream.write(`${buildLine(target, message, meta)}\n`);
+  };
+
+  return {
+    debug: (message, meta) => log('debug', message, meta),
+    info: (message, meta) => log('info', message, meta),
+    warn: (message, meta) => log('warn', message, meta),
+    error: (message, meta) => log('error', message, meta),
+    getLevel: () => level,
+    setLevel: (value) => {
+      level = resolveLevel(value);
+      return level;
+    },
+    isEnabled: enabled,
+    redact,
+  };
+}
+
+const logger = createLogger({ level: process.env.LOG_LEVEL });
 
 /**
  * Strip the query string from a path so query secrets are never logged.
@@ -163,47 +161,32 @@ function sanitizePath(rawUrl) {
 }
 
 /**
- * Express-style middleware that assigns a request id and logs a structured
- * JSON line on response finish.
+ * Build a request logging function bound to a logger. Call the returned
+ * function once the response has finished. It writes one structured line
+ * holding the request id, method, path (query string removed), status and
+ * duration. Headers are never logged, so Authorization values and tokens in
+ * query strings cannot leak.
+ *
+ * @param {ReturnType<typeof createLogger>} [target]
+ * @returns {(req: object, res: object, durationMs: number, requestId?: string) => void}
  */
-function requestLogger(req, res, next) {
-  const requestId = crypto.randomUUID();
-  req.id = requestId;
-  req.requestId = requestId;
-
-  if (typeof res.setHeader === 'function') {
-    res.setHeader('X-Request-Id', requestId);
-  }
-
-  const start = process.hrtime.bigint();
-
-  const onFinish = () => {
-    const durationMs = Number(process.hrtime.bigint() - start) / 1e6;
-    const method = req.method || 'UNKNOWN';
-    const path = sanitizePath(req.originalUrl || req.url || '/');
-    const status = typeof res.statusCode === 'number' ? res.statusCode : 0;
-
-    write('info', 'request', {
-      requestId,
-      method,
-      path,
-      status,
-      durationMs: Math.round(durationMs * 1000) / 1000,
+function requestLogger(target = logger) {
+  return function logRequest(req, res, durationMs, requestId) {
+    const headers = (req && req.headers) || {};
+    const headerId = typeof headers['x-request-id'] === 'string' ? headers['x-request-id'] : null;
+    target.info('request', {
+      requestId: requestId || headerId || crypto.randomUUID(),
+      method: (req && req.method) || 'UNKNOWN',
+      path: sanitizePath((req && (req.originalUrl || req.url)) || '/'),
+      status: res && typeof res.statusCode === 'number' ? res.statusCode : 0,
+      durationMs: Math.round(Number(durationMs || 0) * 1000) / 1000,
     });
   };
-
-  if (typeof res.once === 'function') {
-    res.once('finish', onFinish);
-    res.once('close', onFinish);
-  }
-
-  if (typeof next === 'function') {
-    next();
-  }
 }
 
 module.exports = logger;
 module.exports.logger = logger;
+module.exports.createLogger = createLogger;
 module.exports.requestLogger = requestLogger;
 module.exports.redact = redact;
 module.exports.sanitizePath = sanitizePath;

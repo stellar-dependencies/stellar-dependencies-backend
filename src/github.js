@@ -249,6 +249,57 @@ async function fetchFileContents(options) {
   };
 }
 
+/**
+ * List file paths in a repository using the recursive git trees API.
+ *
+ * @param {object} options
+ * @param {string} options.owner
+ * @param {string} options.repo
+ * @param {string} [options.ref] Defaults to HEAD (the default branch).
+ * @param {string} [options.token]
+ * @param {Function} [options.fetchImpl]
+ * @returns {Promise<{paths: string[], truncated: boolean}>}
+ */
+async function fetchTreePaths(options) {
+  const { owner, repo } = options || {};
+  if (!owner || !repo) {
+    throw new Error('owner and repo are required');
+  }
+  const ref = validateRef(options.ref) || 'HEAD';
+  const token = options.token || process.env.GITHUB_TOKEN || null;
+  const fetchImpl = options.fetchImpl || globalThis.fetch;
+
+  const url = `${GITHUB_API_BASE}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/git/trees/${encodeURIComponent(ref)}?recursive=1`;
+  const headers = {
+    Accept: 'application/vnd.github.v3+json',
+    'User-Agent': 'manifest-scanner',
+  };
+  if (token) {
+    headers.Authorization = `Bearer ${token}`;
+  }
+
+  const response = await fetchImpl(url, { method: 'GET', headers, redirect: 'follow' });
+  if (isRateLimited(response.status, response.headers)) {
+    const { resetTime, retryAfter } = parseRateLimitHeaders(response.headers);
+    throw new GitHubRateLimitError({ resetTime, retryAfter, status: response.status });
+  }
+  if (!response.ok) {
+    const error = new Error(`GitHub API request failed with status ${response.status}`);
+    error.status = response.status;
+    error.code = 'GITHUB_REQUEST_FAILED';
+    throw error;
+  }
+
+  const body = await response.json();
+  const tree = Array.isArray(body && body.tree) ? body.tree : [];
+  return {
+    paths: tree
+      .filter((item) => item && item.type === 'blob' && typeof item.path === 'string')
+      .map((item) => item.path),
+    truncated: Boolean(body && body.truncated),
+  };
+}
+
 module.exports = {
   GITHUB_API_BASE,
   MAX_REF_LENGTH,
@@ -259,4 +310,5 @@ module.exports = {
   isRateLimited,
   buildContentsUrl,
   fetchFileContents,
+  fetchTreePaths,
 };

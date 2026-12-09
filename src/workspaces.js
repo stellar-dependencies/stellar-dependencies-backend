@@ -314,6 +314,57 @@ function collectWorkspaceDependencies(repoRoot, options = {}) {
   };
 }
 
+/**
+ * Select workspace manifests from a list of repository file paths (as
+ * returned by the GitHub trees API). Patterns starting with "!" exclude
+ * matches. Patterns that are absolute or escape the root are ignored. The
+ * root package.json and anything under node_modules are never returned.
+ *
+ * @param {string[]} filePaths Repo-relative POSIX file paths.
+ * @param {string[]} patterns Workspace globs from the root manifest.
+ * @param {object} [options]
+ * @param {number} [options.maxManifests]
+ * @returns {{manifests: string[], truncated: boolean}}
+ */
+function matchWorkspaceManifests(filePaths, patterns, options = {}) {
+  const maxManifests =
+    Number.isInteger(options.maxManifests) && options.maxManifests > 0
+      ? options.maxManifests
+      : DEFAULT_MAX_MANIFESTS;
+
+  const toMatcher = (pattern) => {
+    const clean = pattern.replace(/\\/g, '/').replace(/^\.\//, '');
+    if (clean === '' || clean.startsWith('/') || /^[a-zA-Z]:/.test(clean)) return null;
+    if (clean.split('/').some((segment) => segment === '..')) return null;
+    return globToRegExp(clean);
+  };
+
+  const include = [];
+  const exclude = [];
+  for (const pattern of patterns) {
+    if (typeof pattern !== 'string') continue;
+    const negated = pattern.startsWith('!');
+    const matcher = toMatcher(negated ? pattern.slice(1) : pattern);
+    if (matcher) (negated ? exclude : include).push(matcher);
+  }
+
+  const manifests = [];
+  let truncated = false;
+  for (const filePath of [...filePaths].sort()) {
+    if (!filePath.endsWith('/package.json')) continue;
+    if (filePath.split('/').includes('node_modules')) continue;
+    const dir = filePath.slice(0, -'/package.json'.length);
+    if (!include.some((m) => m.test(dir)) || exclude.some((m) => m.test(dir))) continue;
+    if (manifests.length >= maxManifests) {
+      truncated = true;
+      break;
+    }
+    manifests.push(filePath);
+  }
+
+  return { manifests, truncated };
+}
+
 module.exports = {
   DEFAULT_MAX_MANIFESTS,
   getWorkspacePatterns,
@@ -322,4 +373,5 @@ module.exports = {
   expandWorkspaceManifests,
   collectDependencyNames,
   collectWorkspaceDependencies,
+  matchWorkspaceManifests,
 };

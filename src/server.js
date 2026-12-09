@@ -4,270 +4,58 @@ const http = require('http');
 const { URL } = require('url');
 
 const { loadConfig } = require('./config');
-const { createLogger } = require('./logger');
-const { requestLogger } = require('./requestLogger');
+const { createLogger, requestLogger } = require('./logger');
+const crypto = require('crypto');
 const { scanRepository } = require('./scanner');
-
-const GITHUB_API_BASE = 'https://api.github.com';
-
-/**
- * Build the GitHub contents API URL for a file path within a repository.
- * @param {string} owner
- * @param {string} repo
- * @param {string} filePath
- * @returns {string}
- */
-function buildContentsUrl(owner, repo, filePath) {
-  const encodedPath = filePath
-    .split('/')
-    .map((segment) => encodeURIComponent(segment))
-    .join('/');
-  return `${GITHUB_API_BASE}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(
-    repo
-  )}/contents/${encodedPath}`;
-}
+const { RateLimiter } = require('./rate-limiter');
+const { getClientIp } = require('./client-ip');
+const { TtlCache } = require('./npm-cache');
 
 /**
- * Fetch a file's raw content from the GitHub contents API.
- * Returns null when the file does not exist (404).
- * @param {object} params
- * @param {string} params.owner
- * @param {string} params.repo
- * @param {string} params.filePath
- * @param {string} [params.ref]
- * @param {string} [params.token]
- * @param {Function} [params.fetchImpl]
- * @returns {Promise<string|null>}
+ * Headers for a JSON-only API: nothing may be rendered, framed or sniffed.
  */
-async function fetchFileContent({ owner, repo, filePath, ref, token, fetchImpl }) {
-  const doFetch = fetchImpl || (typeof fetch === 'function' ? fetch : null);
-  if (!doFetch) {
-    throw new Error('No fetch implementation available');
-  }
-
-  let url = buildContentsUrl(owner, repo, filePath);
-  if (ref) {
-    url += `?ref=${encodeURIComponent(ref)}`;
-  }
-
-  const headers = {
-    Accept: 'application/vnd.github.v3.raw',
-    'User-Agent': 'dependency-report',
-  };
-  if (token) {
-    headers.Authorization = `token ${token}`;
-  }
-
-  const response = await doFetch(url, { headers });
-
-  if (response.status === 404) {
-    return null;
-  }
-
-  if (!response.ok) {
-    throw new Error(
-      `Failed to fetch ${filePath} from ${owner}/${repo}: ${response.status} ${response.statusText}`
-    );
-  }
-
-  return response.text();
-}
-
-/**
- * Determine the directory portion of a manifest path (e.g. "packages/app/package.json"
- * -> "packages/app"). Returns '' for a root-level manifest.
- * @param {string} [manifestPath]
- * @returns {string}
- */
-function manifestDirectory(manifestPath) {
-  if (!manifestPath) {
-    return '';
-  }
-  const normalized = manifestPath.replace(/\\/g, '/');
-  const idx = normalized.lastIndexOf('/');
-  if (idx === -1) {
-    return '';
-  }
-  return normalized.slice(0, idx);
-}
-
-/**
- * Join a directory and a filename into a repo-relative path.
- * @param {string} dir
- * @param {string} name
- * @returns {string}
- */
-function joinPath(dir, name) {
-  if (!dir) {
-    return name;
-  }
-  return `${dir.replace(/\/+$/, '')}/${name}`;
-}
-
-/**
- * Parse a package-lock.json string into a map of package name -> installed version.
- * Supports lockfileVersion 2/3 ("packages") and falls back to v1 ("dependencies").
- * @param {string} content
- * @returns {Object<string, string>}
- */
-function parseLockfile(content) {
-  const lock = JSON.parse(content);
-  const versions = {};
-
-  if (lock && lock.packages && typeof lock.packages === 'object') {
-    for (const [key, entry] of Object.entries(lock.packages)) {
-      if (!entry || typeof entry !== 'object') {
-        continue;
-      }
-      if (key === '') {
-        continue;
-      }
-      // Only consider top-level node_modules entries (direct dependencies).
-      const match = /^node_modules\/(.+)$/.exec(key);
-      if (!match) {
-        continue;
-      }
-      const name = match[1];
-      if (name.includes('/node_modules/')) {
-        continue;
-      }
-      if (typeof entry.version === 'string') {
-        versions[name] = entry.version;
-      }
-    }
-    return versions;
-  }
-
-  if (lock && lock.dependencies && typeof lock.dependencies === 'object') {
-    for (const [name, entry] of Object.entries(lock.dependencies)) {
-      if (entry && typeof entry === 'object' && typeof entry.version === 'string') {
-        versions[name] = entry.version;
-      }
-    }
-    return versions;
-  }
-
-  return versions;
-}
-
-/**
- * Fetch and parse the lockfile for a scanned repository, returning a map of
- * direct dependency name -> installed version. Returns null when no lockfile
- * exists so callers can mark installedVersion as 'unknown'.
- *
- * @param {object} params
- * @param {string} params.owner
- * @param {string} params.repo
- * @param {string} [params.manifestPath] path to the package.json being scanned
- * @param {string} [params.ref] git ref / branch
- * @param {string} [params.token] GitHub token (defaults to GITHUB_TOKEN env)
- * @param {Function} [params.fetchImpl] injectable fetch for testing
- * @returns {Promise<Object<string, string>|null>}
- */
-async function fetchInstalledVersions({
-  owner,
-  repo,
-  manifestPath,
-  ref,
-  token,
-  fetchImpl,
-} = {}) {
-  if (!owner || !repo) {
-    throw new Error('owner and repo are required');
-  }
-
-  const authToken = token || process.env.GITHUB_TOKEN;
-  const dir = manifestDirectory(manifestPath);
-  const lockfilePath = joinPath(dir, 'package-lock.json');
-
-  const content = await fetchFileContent({
-    owner,
-    repo,
-    filePath: lockfilePath,
-    ref,
-    token: authToken,
-    fetchImpl,
-  });
-
-  if (content === null) {
-    return null;
-  }
-
-  return parseLockfile(content);
-}
-
-const HOST = process.env.HOST || '0.0.0.0';
-const PORT = parseInt(process.env.PORT, 10) || 3000;
-
-function parseAllowedOrigins(raw) {
-  const set = new Set();
-  if (!raw) return set;
-  for (const part of String(raw).split(',')) {
-    const origin = part.trim();
-    if (origin) set.add(origin);
-  }
-  return set;
-}
-
-const ALLOWED_ORIGINS = parseAllowedOrigins(process.env.ALLOWED_ORIGINS);
-
 function applySecurityHeaders(res) {
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Referrer-Policy', 'no-referrer');
   res.setHeader('Cache-Control', 'no-store');
+  res.setHeader('Content-Security-Policy', "default-src 'none'; frame-ancestors 'none'");
+  res.setHeader('X-Frame-Options', 'DENY');
+  res.setHeader('Cross-Origin-Resource-Policy', 'same-site');
 }
 
-function applyCorsHeaders(req, res) {
+/**
+ * Send CORS headers only for exactly matching allowed origins. A wildcard is
+ * never sent. Vary: Origin is always set so caches keep responses apart.
+ * @returns {boolean} whether the origin is allowed
+ */
+function applyCorsHeaders(req, res, allowedOrigins) {
+  res.setHeader('Vary', 'Origin');
   const origin = req.headers.origin;
-  if (origin && ALLOWED_ORIGINS.has(origin)) {
-    res.setHeader('Access-Control-Allow-Origin', origin);
-    res.setHeader('Vary', 'Origin');
-    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
-    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
-    return true;
+  if (!origin || !allowedOrigins.has(origin)) {
+    return false;
   }
+  res.setHeader('Access-Control-Allow-Origin', origin);
+  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+  res.setHeader('Access-Control-Max-Age', '600');
+  return true;
+}
+
+/**
+ * Apply the per-client scan rate limit. Sends 429 with Retry-After and
+ * returns false when the client is over the limit.
+ */
+function checkRateLimit(req, res, config, requestId) {
+  const result = config.rateLimiter.hit(getClientIp(req, config.trustProxy));
+  res.setHeader('RateLimit-Limit', String(config.rateLimiter.max));
+  res.setHeader('RateLimit-Remaining', String(result.remaining));
+  if (result.allowed) return true;
+  res.setHeader('Retry-After', String(result.retryAfterSeconds));
+  sendJson(res, 429, {
+    error: 'rate_limited',
+    message: `Too many scan requests. Retry after ${result.retryAfterSeconds} second(s).`,
+  }, requestId);
   return false;
-}
-
-// Simple in-memory rate limiter (per client IP).
-const RATE_LIMIT_WINDOW_MS = parseInt(process.env.RATE_LIMIT_WINDOW_MS, 10) || 60 * 1000;
-const RATE_LIMIT_MAX = parseInt(process.env.RATE_LIMIT_MAX, 10) || 60;
-
-const rateLimitBuckets = new Map();
-
-function getClientIp(req) {
-  const forwarded = req.headers['x-forwarded-for'];
-  if (typeof forwarded === 'string' && forwarded.length > 0) {
-    return forwarded.split(',')[0].trim();
-  }
-  return req.socket && req.socket.remoteAddress ? req.socket.remoteAddress : 'unknown';
-}
-
-function isRateLimited(req) {
-  const ip = getClientIp(req);
-  const now = Date.now();
-  let bucket = rateLimitBuckets.get(ip);
-
-  if (!bucket || now - bucket.start >= RATE_LIMIT_WINDOW_MS) {
-    bucket = { start: now, count: 0 };
-    rateLimitBuckets.set(ip, bucket);
-  }
-
-  bucket.count += 1;
-  return bucket.count > RATE_LIMIT_MAX;
-}
-
-// Periodically clean up stale buckets to avoid unbounded memory growth.
-const cleanupTimer = setInterval(() => {
-  const now = Date.now();
-  for (const [ip, bucket] of rateLimitBuckets.entries()) {
-    if (now - bucket.start >= RATE_LIMIT_WINDOW_MS) {
-      rateLimitBuckets.delete(ip);
-    }
-  }
-}, RATE_LIMIT_WINDOW_MS);
-if (typeof cleanupTimer.unref === 'function') {
-  cleanupTimer.unref();
 }
 
 function sendJson(res, statusCode, payload, requestId) {
@@ -284,36 +72,21 @@ function sendJson(res, statusCode, payload, requestId) {
   res.end(body);
 }
 
-function runScan(input) {
-  let scanner;
-  try {
-    scanner = require('./scanner');
-  } catch (err) {
-    scanner = null;
-  }
-  if (scanner && typeof scanner.scan === 'function') {
-    return scanner.scan(input);
-  }
-  if (scanner && typeof scanner === 'function') {
-    return scanner(input);
-  }
-  return { scanned: true, input };
-}
-
 function createServer(config, logger) {
+  if (!config.npmCache) {
+    config.npmCache = new TtlCache({ ttlMs: config.npmCacheTtlMs, maxEntries: config.npmCacheMaxEntries });
+  }
+  if (!config.rateLimiter) {
+    config.rateLimiter = new RateLimiter({ windowMs: config.rateLimitWindowMs, max: config.rateLimitMax });
+  }
+  const stopPruning = config.rateLimiter.startPruning();
+  const logRequest = requestLogger(logger);
   const server = http.createServer((req, res) => {
     const start = process.hrtime.bigint();
-    const requestId = req.headers['x-request-id'] || generateRequestId();
+    const requestId = resolveRequestId(req.headers['x-request-id']);
 
     res.on('finish', () => {
-      const durationMs = Number(process.hrtime.bigint() - start) / 1e6;
-      logger.info('request', {
-        requestId,
-        method: req.method,
-        path: req.url,
-        status: res.statusCode,
-        durationMs: Math.round(durationMs * 1000) / 1000,
-      });
+      logRequest(req, res, Number(process.hrtime.bigint() - start) / 1e6, requestId);
     });
 
     handleRequest(req, res, config, logger, requestId).catch((err) => {
@@ -333,6 +106,8 @@ function createServer(config, logger) {
   server.headersTimeout = config.requestTimeoutMs;
   server.keepAliveTimeout = config.requestTimeoutMs;
 
+  server.on('close', stopPruning);
+
   server.on('clientError', (err, socket) => {
     if (socket.writable) {
       socket.end('HTTP/1.1 400 Bad Request\r\n\r\n');
@@ -346,13 +121,13 @@ async function handleRequest(req, res, config, logger, requestId) {
   applySecurityHeaders(res);
 
   if (req.method === 'OPTIONS') {
-    applyCorsHeaders(req, res);
+    applyCorsHeaders(req, res, config.allowedOrigins);
     res.statusCode = 204;
     res.end();
     return;
   }
 
-  applyCorsHeaders(req, res);
+  applyCorsHeaders(req, res, config.allowedOrigins);
 
   let parsed;
   try {
@@ -385,48 +160,146 @@ async function handleRequest(req, res, config, logger, requestId) {
     return;
   }
 
-  // Rate limiting applies to all other routes.
-  if (isRateLimited(req)) {
-    res.setHeader('Retry-After', Math.ceil(RATE_LIMIT_WINDOW_MS / 1000));
-    sendJson(res, 429, { error: 'Too Many Requests' }, requestId);
-    return;
-  }
-
   if (pathname === '/' && req.method === 'GET') {
-    sendJson(res, 200, { name: 'api', status: 'running' }, requestId);
+    sendJson(res, 200, { name: 'dependency-lens-api', status: 'running' }, requestId);
     return;
   }
 
-  if (req.method === 'POST' && pathname === '/scan') {
-    const body = await readBody(req, config.maxRequestBytes);
-    let payload;
+  if (pathname === '/api/scan' || pathname === '/scan') {
+    if (req.method !== 'GET' && req.method !== 'POST') {
+      res.setHeader('Allow', 'GET, POST, OPTIONS');
+      sendJson(res, 405, { error: 'method_not_allowed' }, requestId);
+      return;
+    }
+    if (!checkRateLimit(req, res, config, requestId)) return;
+
+    let input;
+    if (req.method === 'GET') {
+      input = scanInputFromQuery(parsed.searchParams);
+    } else {
+      const type = String(req.headers['content-type'] || '').split(';')[0].trim().toLowerCase();
+      if (type !== 'application/json') {
+        sendJson(res, 415, { error: 'unsupported_media_type', message: 'Send the request body as application/json.' }, requestId);
+        return;
+      }
+      let body;
+      try {
+        body = await readBody(req, config.maxRequestBytes);
+      } catch (err) {
+        sendJson(res, 413, { error: 'payload_too_large' }, requestId);
+        return;
+      }
+      try {
+        input = scanInputFromBody(body.length ? JSON.parse(body) : {});
+      } catch (err) {
+        sendJson(res, 400, { error: 'invalid_json', message: 'Request body is not valid JSON.' }, requestId);
+        return;
+      }
+    }
+
+    if (typeof input.repository !== 'string' || input.repository.length === 0) {
+      sendJson(res, 400, { error: 'missing_repository', message: 'Provide a GitHub repository URL or owner/name.' }, requestId);
+      return;
+    }
+
     try {
-      payload = body.length ? JSON.parse(body) : {};
+      const { repository, ...scanOptions } = input;
+      const result = await scanRepository(repository, {
+        ...scanOptions,
+        token: config.githubToken,
+        cache: config.npmCache,
+        concurrency: config.lookupConcurrency,
+        maxResponseBytes: config.maxResponseBytes,
+        requestTimeoutMs: config.requestTimeoutMs,
+        fetchImpl: config.fetchImpl,
+      });
+      sendJson(res, 200, result, requestId);
     } catch (err) {
-      sendJson(res, 400, { error: 'invalid_json' }, requestId);
-      return;
+      const { status, payload, headers } = scanErrorResponse(err);
+      if (status >= 500) {
+        logger.warn('scan_failed', { requestId, code: err && err.code, message: err && err.message });
+      }
+      for (const [name, value] of Object.entries(headers)) res.setHeader(name, value);
+      sendJson(res, status, payload, requestId);
     }
-
-    const repository = payload && payload.repository;
-    if (typeof repository !== 'string' || repository.length === 0) {
-      sendJson(res, 400, { error: 'missing_repository' }, requestId);
-      return;
-    }
-
-    const result = await scanRepository(repository, {
-      token: config.githubToken,
-      concurrency: config.lookupConcurrency,
-      maxResponseBytes: config.maxResponseBytes,
-      requestTimeoutMs: config.requestTimeoutMs,
-    });
-
-    sendJson(res, 200, result, requestId);
     return;
   }
 
   // Catch-all: unknown routes return a JSON 404. The API server no longer
   // serves frontend assets; the UI lives in a separate repository.
   sendJson(res, 404, { error: 'not_found' }, requestId);
+}
+
+const TRUE_VALUES = new Set(['1', 'true', 'yes']);
+
+function flag(value) {
+  if (typeof value === 'boolean') return value;
+  return typeof value === 'string' && TRUE_VALUES.has(value.toLowerCase());
+}
+
+function optionalInt(value) {
+  if (value === undefined || value === null || value === '') return undefined;
+  return typeof value === 'number' ? value : Number(value);
+}
+
+/** Map GET /api/scan query parameters to scan options. */
+function scanInputFromQuery(params) {
+  return {
+    repository: params.get('repo') || params.get('repository') || '',
+    manifestPath: params.get('path') || undefined,
+    ref: params.has('ref') ? params.get('ref') : undefined,
+    includeDevDependencies: flag(params.get('dev')),
+    includePeerDependencies: flag(params.get('peers')),
+    transitive: flag(params.get('transitive')),
+    maxDepth: optionalInt(params.get('depth')),
+    maxPackages: optionalInt(params.get('maxPackages')),
+  };
+}
+
+/** Map a POST /api/scan JSON body to scan options. */
+function scanInputFromBody(payload) {
+  const body = payload && typeof payload === 'object' && !Array.isArray(payload) ? payload : {};
+  return {
+    repository: body.repository || body.repo || '',
+    manifestPath: body.manifestPath || body.path || undefined,
+    ref: body.ref == null ? undefined : body.ref,
+    includeDevDependencies: flag(body.includeDevDependencies ?? body.dev),
+    includePeerDependencies: flag(body.includePeerDependencies ?? body.peers),
+    transitive: flag(body.transitive),
+    maxDepth: optionalInt(body.maxDepth ?? body.depth),
+    maxPackages: optionalInt(body.maxPackages),
+  };
+}
+
+/**
+ * Translate a scan failure into an HTTP response. Messages are safe to show:
+ * they come from validation or describe the upstream condition.
+ */
+function scanErrorResponse(err) {
+  const code = err && err.code;
+  const message = err && err.message ? err.message : 'Scan failed';
+  if (code === 'INVALID_INPUT') {
+    return { status: 400, payload: { error: 'invalid_input', message }, headers: {} };
+  }
+  if (code === 'MANIFEST_NOT_FOUND') {
+    return { status: 404, payload: { error: 'manifest_not_found', message }, headers: {} };
+  }
+  if (code === 'GITHUB_RATE_LIMIT') {
+    const headers = {};
+    if (err.retryAfter != null) headers['Retry-After'] = String(err.retryAfter);
+    else if (err.resetTime) {
+      headers['Retry-After'] = String(Math.max(1, Math.ceil((err.resetTime.getTime() - Date.now()) / 1000)));
+    }
+    return {
+      status: 503,
+      payload: { error: 'github_rate_limited', message, resetAt: err.resetTime ? err.resetTime.toISOString() : null },
+      headers,
+    };
+  }
+  if (code === 'GITHUB_REQUEST_FAILED' && err.status === 404) {
+    return { status: 404, payload: { error: 'repository_not_found', message: 'Repository or ref not found on GitHub.' }, headers: {} };
+  }
+  return { status: 502, payload: { error: 'upstream_error', message: 'Could not complete the scan against GitHub or npm.' }, headers: {} };
 }
 
 function readBody(req, maxBytes) {
@@ -456,12 +329,15 @@ function readBody(req, maxBytes) {
   });
 }
 
-function generateRequestId() {
-  return (
-    Date.now().toString(36) +
-    '-' +
-    Math.random().toString(36).slice(2, 10)
-  );
+const REQUEST_ID_PATTERN = /^[A-Za-z0-9._-]{1,128}$/;
+
+/**
+ * Reuse an incoming X-Request-Id only when it is short and plain, so
+ * clients cannot inject arbitrary text into logs or response headers.
+ */
+function resolveRequestId(header) {
+  if (typeof header === 'string' && REQUEST_ID_PATTERN.test(header)) return header;
+  return crypto.randomUUID();
 }
 
 function main() {
@@ -483,19 +359,36 @@ function main() {
   const logger = createLogger({ level: config.logLevel });
   const server = createServer(config, logger);
 
-  const host = process.env.HOST || '0.0.0.0';
-
-  server.listen(config.port, host, () => {
-    logger.info('server_started', { port: config.port, host });
+  server.listen(config.port, config.host, () => {
+    logger.info('server_started', {
+      host: config.host,
+      port: config.port,
+      githubAuth: config.githubToken ? 'enabled' : 'disabled',
+      allowedOrigins: [...config.allowedOrigins],
+      trustProxy: config.trustProxy,
+    });
   });
 
   const shutdown = (signal) => {
     logger.info('server_stopping', { signal });
     server.close(() => process.exit(0));
+    // Do not hang on keep-alive sockets during shutdown.
+    if (typeof server.closeIdleConnections === 'function') server.closeIdleConnections();
+    setTimeout(() => process.exit(0), 5000).unref();
   };
 
   process.on('SIGINT', () => shutdown('SIGINT'));
   process.on('SIGTERM', () => shutdown('SIGTERM'));
+}
+
+/**
+ * Create a server from the environment and start listening. Accepts the same
+ * arguments as http.Server#listen and returns the server.
+ */
+function listen(...args) {
+  const config = loadConfig(process.env);
+  const server = createServer(config, createLogger({ level: config.logLevel }));
+  return server.listen(...args);
 }
 
 if (require.main === module) {
@@ -506,14 +399,11 @@ module.exports = {
   createServer,
   handleRequest,
   main,
-  runScan,
-  server: createServer,
-  parseAllowedOrigins,
-  ALLOWED_ORIGINS,
-  fetchInstalledVersions,
-  parseLockfile,
-  manifestDirectory,
-  joinPath,
-  buildContentsUrl,
-  fetchFileContent,
+  listen,
+  applyCorsHeaders,
+  applySecurityHeaders,
+  scanInputFromQuery,
+  scanInputFromBody,
+  scanErrorResponse,
+  resolveRequestId,
 };

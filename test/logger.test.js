@@ -58,3 +58,40 @@ test('LOG_LEVEL filtering suppresses lower-level lines', () => {
   const levels = lines.map((line) => JSON.parse(line).level);
   assert.deepStrictEqual(levels, ['warn', 'error']);
 });
+test('redact masks nested secrets and drops authorization keys', () => {
+  const { lines, stream } = captureStream();
+  const logger = createLogger({ level: 'debug', stream });
+
+  logger.info('upstream', {
+    headers: { Authorization: 'Bearer abc', 'user-agent': 'x' },
+    nested: { githubToken: 'ghp_secret', password: 'p', ok: 1 },
+    list: [{ apiSecret: 's' }],
+  });
+
+  const parsed = JSON.parse(lines[0]);
+  assert.deepStrictEqual(parsed.headers, { 'user-agent': 'x' });
+  assert.deepStrictEqual(parsed.nested, {
+    githubToken: '[REDACTED]',
+    password: '[REDACTED]',
+    ok: 1,
+  });
+  assert.deepStrictEqual(parsed.list, [{ apiSecret: '[REDACTED]' }]);
+});
+
+test('sanitizePath strips query strings and fragments', () => {
+  const { sanitizePath } = require('../src/logger');
+  assert.strictEqual(sanitizePath('/api/scan?repo=a/b&token=x'), '/api/scan');
+  assert.strictEqual(sanitizePath('/a#frag'), '/a');
+  assert.strictEqual(sanitizePath('?only=query'), '/');
+  assert.strictEqual(sanitizePath(''), '/');
+  assert.strictEqual(sanitizePath(undefined), '/');
+});
+
+test('invalid level falls back to info', () => {
+  const { lines, stream } = captureStream();
+  const logger = createLogger({ level: 'verbose', stream });
+  assert.strictEqual(logger.getLevel(), 'info');
+  logger.debug('hidden');
+  logger.info('shown');
+  assert.strictEqual(lines.length, 1);
+});
