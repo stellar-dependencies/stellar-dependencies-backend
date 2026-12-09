@@ -39,3 +39,44 @@ test('isRateLimited recognises GitHub rate-limit responses', () => {
   assert.strictEqual(isRateLimited(403, new Headers({ 'x-ratelimit-remaining': '10' })), false);
   assert.strictEqual(isRateLimited(404, new Headers({ 'x-ratelimit-remaining': '0' })), false);
 });
+
+test('fetchFileContents decodes base64 content and sends the token', async () => {
+  const fetchImpl = fakeFetch([['contents/package.json', githubFile('{"name":"x"}')]]);
+  const file = await fetchFileContents({ owner: 'o', repo: 'r', path: 'package.json', token: 'tkn', fetchImpl });
+  assert.strictEqual(file.content, '{"name":"x"}');
+  assert.strictEqual(file.sha, 'abc123');
+  assert.strictEqual(fetchImpl.calls[0].init.headers.Authorization, 'Bearer tkn');
+});
+
+test('fetchFileContents raises an actionable rate-limit error without retrying', async () => {
+  const fetchImpl = fakeFetch([[
+    'contents',
+    jsonResponse(403, { message: 'API rate limit exceeded' }, {
+      'x-ratelimit-remaining': '0',
+      'x-ratelimit-reset': '1700000000',
+    }),
+  ]]);
+  await assert.rejects(
+    fetchFileContents({ owner: 'o', repo: 'r', path: 'package.json', token: 't', fetchImpl }),
+    (err) => {
+      assert.strictEqual(err.code, 'GITHUB_RATE_LIMIT');
+      assert.strictEqual(err.retryable, false);
+      assert.match(err.message, /2023-11-14T22:13:20\.000Z/);
+      assert.match(err.message, /GITHUB_TOKEN/);
+      return true;
+    }
+  );
+  assert.strictEqual(fetchImpl.calls.length, 1);
+});
+
+test('fetchFileContents reports 404s with a status and rejects directories', async () => {
+  await assert.rejects(
+    fetchFileContents({ owner: 'o', repo: 'r', path: 'missing.json', token: 't', fetchImpl: fakeFetch([]) }),
+    (err) => err.status === 404
+  );
+  const dir = fakeFetch([['contents', jsonResponse(200, [{ name: 'a' }])]]);
+  await assert.rejects(
+    fetchFileContents({ owner: 'o', repo: 'r', path: 'src', token: 't', fetchImpl: dir }),
+    /directory/
+  );
+});
