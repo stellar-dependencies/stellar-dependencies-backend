@@ -9,12 +9,13 @@ const DEFAULT_MAX_DEPTH = 3;
 const DEFAULT_MAX_PACKAGES = 100;
 
 const ALLOWED_HOSTS = Object.freeze([
+  'github.com',
   'api.github.com',
   'raw.githubusercontent.com',
   'registry.npmjs.org',
 ]);
 
-const GITHUB_HOST = 'api.github.com';
+const GITHUB_HOST = 'github.com';
 
 const DIRECT_DEPENDENCY_FIELDS = ['dependencies', 'devDependencies'];
 const PEER_DEPENDENCY_FIELD = 'peerDependencies';
