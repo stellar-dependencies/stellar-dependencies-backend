@@ -124,3 +124,15 @@ test('parseManifest merges optionalDependencies and keeps devDependencies apart'
     { c: '^3.0.0' }
   );
 });
+
+test('parseManifest accepts JSON strings and rejects non-objects', () => {
+  assert.deepStrictEqual(parseManifest('{"dependencies":{"x":"1"}}').dependencies, { x: '1' });
+  assert.throws(() => parseManifest('{not json'), /valid JSON/);
+  assert.throws(() => parseManifest('[]'), /JSON object/);
+  assert.throws(() => parseManifest(null), /JSON object/);
+});
+
+test('parseManifest ignores non-string dependency specs', () => {
+  const parsed = parseManifest({ dependencies: { ok: '1.0.0', bad: 5, worse: null } });
+  assert.deepStrictEqual(parsed.dependencies, { ok: '1.0.0' });
+});
