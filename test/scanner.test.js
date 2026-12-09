@@ -4,6 +4,7 @@ const assert = require('node:assert');
 const {
   parseManifest,
   buildReport,
+  parseRepositoryUrl,
 } = require('../src/scanner');
 
 test('parseManifest collects peerDependencies separately from dependencies', () => {
@@ -107,4 +108,19 @@ test('report omits peer dependency section when opt-in flag is false', () => {
 
   assert.strictEqual(report.peerDependencies, undefined);
   assert.deepStrictEqual(report.dependencies, { lodash: '^4.17.21' });
+});
+test('parseManifest merges optionalDependencies and keeps devDependencies apart', () => {
+  const parsed = parseManifest({
+    dependencies: { a: '1.0.0' },
+    optionalDependencies: { b: '^2.0.0' },
+    devDependencies: { c: '^3.0.0' },
+  });
+  assert.deepStrictEqual(parsed.dependencies, { a: '1.0.0', b: '^2.0.0' });
+  assert.deepStrictEqual(parsed.devDependencies, { c: '^3.0.0' });
+
+  assert.strictEqual(buildReport(parsed).devDependencies, undefined);
+  assert.deepStrictEqual(
+    buildReport(parsed, { includeDevDependencies: true }).devDependencies,
+    { c: '^3.0.0' }
+  );
 });
