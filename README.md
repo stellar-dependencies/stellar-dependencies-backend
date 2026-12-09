@@ -1,6 +1,6 @@
 # DependencyLens Backend
 
-![CI](https://github.com/OWNER/REPO/actions/workflows/ci.yml/badge.svg)
+[![CI](https://github.com/stellar-dependencies/stellar-dependencies-backend/actions/workflows/ci.yml/badge.svg)](https://github.com/stellar-dependencies/stellar-dependencies-backend/actions/workflows/ci.yml)
 
 HTTP API and GitHub/npm scanner for DependencyLens: see the open-source projects behind a JavaScript application and prepare a funding shortlist.
 
@@ -22,7 +22,14 @@ Install Node.js 22 or newer, then run:
 npm start
 ```
 
-There are no third-party runtime dependencies, so no `npm install` is needed. The server reads `HOST` and `PORT` (see `.env.example`).
+There are no third-party runtime dependencies, so no `npm install` is needed. The server listens on `http://127.0.0.1:3000` by default (see `HOST` and `PORT` below). Check that it is up and run a first scan:
+
+```sh
+curl http://127.0.0.1:3000/healthz
+curl "http://127.0.0.1:3000/api/scan?repo=expressjs/express"
+```
+
+Unauthenticated GitHub requests are limited to about 60 per hour per IP, and each scan uses a few. Set `GITHUB_TOKEN` (see below) for anything beyond a quick try.
 
 Cross-origin access is disabled by default. To let the web UI call the API from another origin, set `ALLOWED_ORIGINS` to a comma-separated list of exact origins, for example `ALLOWED_ORIGINS=https://app.example.com,http://localhost:5173`. Only listed origins receive CORS headers; a wildcard is never sent.
 
@@ -35,6 +42,7 @@ Optional configuration: copy `.env.example` to `.env` (Windows PowerShell: `Copy
 | `HOST` | `127.0.0.1` | Bind address |
 | `PORT` | `3000` | Listen port |
 | `GITHUB_TOKEN` | unset | Raises GitHub API capacity (public repository reads only) |
+| `ALLOWED_ORIGINS` | unset | Comma-separated exact origins that receive CORS headers; `*` is rejected |
 | `RATE_LIMIT_WINDOW_MS` | `60000` | Rate-limit window length in milliseconds |
 | `RATE_LIMIT_MAX` | `30` | Maximum scan requests per client per window |
 | `TRUST_PROXY` | `false` | Trust `X-Forwarded-For` for client IPs (see caveat below) |
@@ -45,7 +53,7 @@ Optional configuration: copy `.env.example` to `.env` (Windows PowerShell: `Copy
 | `MAX_RESPONSE_BYTES` | `5242880` | Maximum accepted response size in bytes |
 | `LOOKUP_CONCURRENCY` | `6` | Number of concurrent npm lookups |
 
-All tunable limits are validated at startup; the server exits with an error on invalid values.
+All values are validated at startup. On an invalid value the server exits with a JSON `invalid_configuration` line naming the variable and its accepted range.
 
 ### Rate limiting
 
