@@ -151,3 +151,19 @@ test('ALLOWED_ORIGINS is parsed into a set of exact origins', () => {
 test('ALLOWED_ORIGINS rejects a wildcard', () => {
   assert.throws(() => loadConfig({ ALLOWED_ORIGINS: '*' }), /wildcard/);
 });
+
+test('PORT, rate-limit and cache settings use defaults and validate input', () => {
+  const config = loadConfig({});
+  assert.strictEqual(config.host, '127.0.0.1');
+  assert.strictEqual(config.port, 3000);
+  assert.strictEqual(config.rateLimitWindowMs, 60000);
+  assert.strictEqual(config.rateLimitMax, 30);
+  assert.strictEqual(config.npmCacheTtlMs, 300000);
+  assert.strictEqual(config.npmCacheMaxEntries, 500);
+  assert.strictEqual(config.githubToken, null);
+
+  assert.throws(() => loadConfig({ PORT: '70000' }), /PORT/);
+  assert.throws(() => loadConfig({ RATE_LIMIT_MAX: '0' }), /RATE_LIMIT_MAX/);
+  assert.throws(() => loadConfig({ NPM_CACHE_TTL_MS: '1.5' }), /NPM_CACHE_TTL_MS/);
+  assert.strictEqual(loadConfig({ GITHUB_TOKEN: '  ' }).githubToken, null);
+});
