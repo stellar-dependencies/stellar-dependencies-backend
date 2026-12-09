@@ -8,6 +8,7 @@ const { createLogger } = require('./logger');
 const { scanRepository } = require('./scanner');
 const { RateLimiter } = require('./rate-limiter');
 const { getClientIp } = require('./client-ip');
+const { TtlCache } = require('./npm-cache');
 
 /**
  * Headers for a JSON-only API: nothing may be rendered, framed or sniffed.
@@ -71,6 +72,9 @@ function sendJson(res, statusCode, payload, requestId) {
 }
 
 function createServer(config, logger) {
+  if (!config.npmCache) {
+    config.npmCache = new TtlCache({ ttlMs: config.npmCacheTtlMs, maxEntries: config.npmCacheMaxEntries });
+  }
   if (!config.rateLimiter) {
     config.rateLimiter = new RateLimiter({ windowMs: config.rateLimitWindowMs, max: config.rateLimitMax });
   }
@@ -162,41 +166,145 @@ async function handleRequest(req, res, config, logger, requestId) {
   }
 
   if (pathname === '/' && req.method === 'GET') {
-    sendJson(res, 200, { name: 'api', status: 'running' }, requestId);
+    sendJson(res, 200, { name: 'dependency-lens-api', status: 'running' }, requestId);
     return;
   }
 
-  if (req.method === 'POST' && pathname === '/scan') {
+  if (pathname === '/api/scan' || pathname === '/scan') {
+    if (req.method !== 'GET' && req.method !== 'POST') {
+      res.setHeader('Allow', 'GET, POST, OPTIONS');
+      sendJson(res, 405, { error: 'method_not_allowed' }, requestId);
+      return;
+    }
     if (!checkRateLimit(req, res, config, requestId)) return;
-    const body = await readBody(req, config.maxRequestBytes);
-    let payload;
+
+    let input;
+    if (req.method === 'GET') {
+      input = scanInputFromQuery(parsed.searchParams);
+    } else {
+      const type = String(req.headers['content-type'] || '').split(';')[0].trim().toLowerCase();
+      if (type !== 'application/json') {
+        sendJson(res, 415, { error: 'unsupported_media_type', message: 'Send the request body as application/json.' }, requestId);
+        return;
+      }
+      let body;
+      try {
+        body = await readBody(req, config.maxRequestBytes);
+      } catch (err) {
+        sendJson(res, 413, { error: 'payload_too_large' }, requestId);
+        return;
+      }
+      try {
+        input = scanInputFromBody(body.length ? JSON.parse(body) : {});
+      } catch (err) {
+        sendJson(res, 400, { error: 'invalid_json', message: 'Request body is not valid JSON.' }, requestId);
+        return;
+      }
+    }
+
+    if (typeof input.repository !== 'string' || input.repository.length === 0) {
+      sendJson(res, 400, { error: 'missing_repository', message: 'Provide a GitHub repository URL or owner/name.' }, requestId);
+      return;
+    }
+
     try {
-      payload = body.length ? JSON.parse(body) : {};
+      const { repository, ...scanOptions } = input;
+      const result = await scanRepository(repository, {
+        ...scanOptions,
+        token: config.githubToken,
+        cache: config.npmCache,
+        concurrency: config.lookupConcurrency,
+        maxResponseBytes: config.maxResponseBytes,
+        requestTimeoutMs: config.requestTimeoutMs,
+        fetchImpl: config.fetchImpl,
+      });
+      sendJson(res, 200, result, requestId);
     } catch (err) {
-      sendJson(res, 400, { error: 'invalid_json' }, requestId);
-      return;
+      const { status, payload, headers } = scanErrorResponse(err);
+      if (status >= 500) {
+        logger.warn('scan_failed', { requestId, code: err && err.code, message: err && err.message });
+      }
+      for (const [name, value] of Object.entries(headers)) res.setHeader(name, value);
+      sendJson(res, status, payload, requestId);
     }
-
-    const repository = payload && payload.repository;
-    if (typeof repository !== 'string' || repository.length === 0) {
-      sendJson(res, 400, { error: 'missing_repository' }, requestId);
-      return;
-    }
-
-    const result = await scanRepository(repository, {
-      token: config.githubToken,
-      concurrency: config.lookupConcurrency,
-      maxResponseBytes: config.maxResponseBytes,
-      requestTimeoutMs: config.requestTimeoutMs,
-    });
-
-    sendJson(res, 200, result, requestId);
     return;
   }
 
   // Catch-all: unknown routes return a JSON 404. The API server no longer
   // serves frontend assets; the UI lives in a separate repository.
   sendJson(res, 404, { error: 'not_found' }, requestId);
+}
+
+const TRUE_VALUES = new Set(['1', 'true', 'yes']);
+
+function flag(value) {
+  if (typeof value === 'boolean') return value;
+  return typeof value === 'string' && TRUE_VALUES.has(value.toLowerCase());
+}
+
+function optionalInt(value) {
+  if (value === undefined || value === null || value === '') return undefined;
+  return typeof value === 'number' ? value : Number(value);
+}
+
+/** Map GET /api/scan query parameters to scan options. */
+function scanInputFromQuery(params) {
+  return {
+    repository: params.get('repo') || params.get('repository') || '',
+    manifestPath: params.get('path') || undefined,
+    ref: params.has('ref') ? params.get('ref') : undefined,
+    includeDevDependencies: flag(params.get('dev')),
+    includePeerDependencies: flag(params.get('peers')),
+    transitive: flag(params.get('transitive')),
+    maxDepth: optionalInt(params.get('depth')),
+    maxPackages: optionalInt(params.get('maxPackages')),
+  };
+}
+
+/** Map a POST /api/scan JSON body to scan options. */
+function scanInputFromBody(payload) {
+  const body = payload && typeof payload === 'object' && !Array.isArray(payload) ? payload : {};
+  return {
+    repository: body.repository || body.repo || '',
+    manifestPath: body.manifestPath || body.path || undefined,
+    ref: body.ref == null ? undefined : body.ref,
+    includeDevDependencies: flag(body.includeDevDependencies ?? body.dev),
+    includePeerDependencies: flag(body.includePeerDependencies ?? body.peers),
+    transitive: flag(body.transitive),
+    maxDepth: optionalInt(body.maxDepth ?? body.depth),
+    maxPackages: optionalInt(body.maxPackages),
+  };
+}
+
+/**
+ * Translate a scan failure into an HTTP response. Messages are safe to show:
+ * they come from validation or describe the upstream condition.
+ */
+function scanErrorResponse(err) {
+  const code = err && err.code;
+  const message = err && err.message ? err.message : 'Scan failed';
+  if (code === 'INVALID_INPUT') {
+    return { status: 400, payload: { error: 'invalid_input', message }, headers: {} };
+  }
+  if (code === 'MANIFEST_NOT_FOUND') {
+    return { status: 404, payload: { error: 'manifest_not_found', message }, headers: {} };
+  }
+  if (code === 'GITHUB_RATE_LIMIT') {
+    const headers = {};
+    if (err.retryAfter != null) headers['Retry-After'] = String(err.retryAfter);
+    else if (err.resetTime) {
+      headers['Retry-After'] = String(Math.max(1, Math.ceil((err.resetTime.getTime() - Date.now()) / 1000)));
+    }
+    return {
+      status: 503,
+      payload: { error: 'github_rate_limited', message, resetAt: err.resetTime ? err.resetTime.toISOString() : null },
+      headers,
+    };
+  }
+  if (code === 'GITHUB_REQUEST_FAILED' && err.status === 404) {
+    return { status: 404, payload: { error: 'repository_not_found', message: 'Repository or ref not found on GitHub.' }, headers: {} };
+  }
+  return { status: 502, payload: { error: 'upstream_error', message: 'Could not complete the scan against GitHub or npm.' }, headers: {} };
 }
 
 function readBody(req, maxBytes) {
@@ -279,4 +387,7 @@ module.exports = {
   server: createServer,
   applyCorsHeaders,
   applySecurityHeaders,
+  scanInputFromQuery,
+  scanInputFromBody,
+  scanErrorResponse,
 };
