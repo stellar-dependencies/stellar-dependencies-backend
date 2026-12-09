@@ -80,3 +80,22 @@ test('fetchFileContents reports 404s with a status and rejects directories', asy
     /directory/
   );
 });
+
+test('fetchTreePaths lists blob paths from the recursive tree API', async () => {
+  const { fetchTreePaths } = require('../src/github');
+  const fetchImpl = fakeFetch([[
+    /git\/trees\/HEAD\?recursive=1$/,
+    jsonResponse(200, {
+      truncated: false,
+      tree: [
+        { path: 'package.json', type: 'blob' },
+        { path: 'packages', type: 'tree' },
+        { path: 'packages/a/package.json', type: 'blob' },
+      ],
+    }),
+  ]]);
+  assert.deepStrictEqual(await fetchTreePaths({ owner: 'o', repo: 'r', token: 't', fetchImpl }), {
+    paths: ['package.json', 'packages/a/package.json'],
+    truncated: false,
+  });
+});
