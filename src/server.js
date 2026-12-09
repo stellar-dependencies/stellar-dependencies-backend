@@ -6,6 +6,8 @@ const { URL } = require('url');
 const { loadConfig } = require('./config');
 const { createLogger } = require('./logger');
 const { scanRepository } = require('./scanner');
+const { RateLimiter } = require('./rate-limiter');
+const { getClientIp } = require('./client-ip');
 
 /**
  * Headers for a JSON-only API: nothing may be rendered, framed or sniffed.
@@ -37,45 +39,21 @@ function applyCorsHeaders(req, res, allowedOrigins) {
   return true;
 }
 
-// Simple in-memory rate limiter (per client IP).
-const RATE_LIMIT_WINDOW_MS = parseInt(process.env.RATE_LIMIT_WINDOW_MS, 10) || 60 * 1000;
-const RATE_LIMIT_MAX = parseInt(process.env.RATE_LIMIT_MAX, 10) || 60;
-
-const rateLimitBuckets = new Map();
-
-function getClientIp(req) {
-  const forwarded = req.headers['x-forwarded-for'];
-  if (typeof forwarded === 'string' && forwarded.length > 0) {
-    return forwarded.split(',')[0].trim();
-  }
-  return req.socket && req.socket.remoteAddress ? req.socket.remoteAddress : 'unknown';
-}
-
-function isRateLimited(req) {
-  const ip = getClientIp(req);
-  const now = Date.now();
-  let bucket = rateLimitBuckets.get(ip);
-
-  if (!bucket || now - bucket.start >= RATE_LIMIT_WINDOW_MS) {
-    bucket = { start: now, count: 0 };
-    rateLimitBuckets.set(ip, bucket);
-  }
-
-  bucket.count += 1;
-  return bucket.count > RATE_LIMIT_MAX;
-}
-
-// Periodically clean up stale buckets to avoid unbounded memory growth.
-const cleanupTimer = setInterval(() => {
-  const now = Date.now();
-  for (const [ip, bucket] of rateLimitBuckets.entries()) {
-    if (now - bucket.start >= RATE_LIMIT_WINDOW_MS) {
-      rateLimitBuckets.delete(ip);
-    }
-  }
-}, RATE_LIMIT_WINDOW_MS);
-if (typeof cleanupTimer.unref === 'function') {
-  cleanupTimer.unref();
+/**
+ * Apply the per-client scan rate limit. Sends 429 with Retry-After and
+ * returns false when the client is over the limit.
+ */
+function checkRateLimit(req, res, config, requestId) {
+  const result = config.rateLimiter.hit(getClientIp(req, config.trustProxy));
+  res.setHeader('RateLimit-Limit', String(config.rateLimiter.max));
+  res.setHeader('RateLimit-Remaining', String(result.remaining));
+  if (result.allowed) return true;
+  res.setHeader('Retry-After', String(result.retryAfterSeconds));
+  sendJson(res, 429, {
+    error: 'rate_limited',
+    message: `Too many scan requests. Retry after ${result.retryAfterSeconds} second(s).`,
+  }, requestId);
+  return false;
 }
 
 function sendJson(res, statusCode, payload, requestId) {
@@ -93,6 +71,10 @@ function sendJson(res, statusCode, payload, requestId) {
 }
 
 function createServer(config, logger) {
+  if (!config.rateLimiter) {
+    config.rateLimiter = new RateLimiter({ windowMs: config.rateLimitWindowMs, max: config.rateLimitMax });
+  }
+  const stopPruning = config.rateLimiter.startPruning();
   const server = http.createServer((req, res) => {
     const start = process.hrtime.bigint();
     const requestId = req.headers['x-request-id'] || generateRequestId();
@@ -124,6 +106,8 @@ function createServer(config, logger) {
   server.requestTimeout = config.requestTimeoutMs;
   server.headersTimeout = config.requestTimeoutMs;
   server.keepAliveTimeout = config.requestTimeoutMs;
+
+  server.on('close', stopPruning);
 
   server.on('clientError', (err, socket) => {
     if (socket.writable) {
@@ -177,19 +161,13 @@ async function handleRequest(req, res, config, logger, requestId) {
     return;
   }
 
-  // Rate limiting applies to all other routes.
-  if (isRateLimited(req)) {
-    res.setHeader('Retry-After', Math.ceil(RATE_LIMIT_WINDOW_MS / 1000));
-    sendJson(res, 429, { error: 'Too Many Requests' }, requestId);
-    return;
-  }
-
   if (pathname === '/' && req.method === 'GET') {
     sendJson(res, 200, { name: 'api', status: 'running' }, requestId);
     return;
   }
 
   if (req.method === 'POST' && pathname === '/scan') {
+    if (!checkRateLimit(req, res, config, requestId)) return;
     const body = await readBody(req, config.maxRequestBytes);
     let payload;
     try {
