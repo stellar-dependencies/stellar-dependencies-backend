@@ -70,3 +70,40 @@ test('scanRepository includes dev and peer dependencies only on request', async 
   assert.strictEqual(types.react, 'peerDependencies');
   assert.strictEqual(report.summary.total, 5);
 });
+
+test('scanRepository passes the ref and manifest path to GitHub', async () => {
+  const fetchImpl = fakeFetch([
+    [/contents\/packages\/web\/package\.json\?ref=v1\.0\.0$/, githubFile({ dependencies: {} })],
+  ]);
+  const report = await scanRepository('acme/app', {
+    token: 't', fetchImpl, ref: 'v1.0.0', manifestPath: 'packages/web/package.json',
+  });
+  assert.strictEqual(report.repository.ref, 'v1.0.0');
+  assert.strictEqual(report.lockfileFound, false);
+  assert.deepStrictEqual(report.summary, { total: 0, resolved: 0, failed: 0, unsupported: 0 });
+});
+
+test('scanRepository rejects invalid input before any request', async () => {
+  const fetchImpl = fakeFetch([]);
+  const invalid = [
+    ['https://gitlab.com/a/b', {}],
+    ['acme/app', { manifestPath: '../package.json' }],
+    ['acme/app', { manifestPath: 'composer.json' }],
+    ['acme/app', { ref: '../etc' }],
+  ];
+  for (const [repo, opts] of invalid) {
+    await assert.rejects(
+      scanRepository(repo, { ...opts, token: 't', fetchImpl }),
+      (err) => err.code === 'INVALID_INPUT',
+      `${repo} ${JSON.stringify(opts)}`
+    );
+  }
+  assert.strictEqual(fetchImpl.calls.length, 0);
+});
+
+test('scanRepository reports a missing manifest distinctly', async () => {
+  await assert.rejects(
+    scanRepository('acme/app', { token: 't', fetchImpl: fakeFetch([]) }),
+    (err) => err.code === 'MANIFEST_NOT_FOUND' && /No package\.json found in acme\/app/.test(err.message)
+  );
+});
