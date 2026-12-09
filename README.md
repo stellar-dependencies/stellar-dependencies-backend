@@ -65,12 +65,6 @@ Client IPs come from the socket address by default. Set `TRUST_PROXY=true` only 
 
 npm registry lookups are cached in memory with a TTL and a bounded entry count (`NPM_CACHE_TTL_MS`, `NPM_CACHE_MAX_ENTRIES`). Repeated scans of the same package within the TTL make no upstream request. Tests can bypass the cache.
 
-```sh
-npm run dev     # Watch server files
-npm test        # Unit and HTTP integration tests
-npm run check   # JavaScript syntax checks
-```
-
 ## Included features
 
 - GitHub public repository validation and manifest retrieval.
@@ -217,9 +211,29 @@ Report vulnerabilities privately as described in `SECURITY.md`.
 
 ## Project structure
 
-- `src/`: HTTP API, GitHub/npm scanner and validation.
-- `test/`: scanner and HTTP tests.
-- `docs/`: architecture, roadmap, Drips workflow and deployment.
+| Path | Contents |
+| --- | --- |
+| `src/server.js` | HTTP server, routing, CORS, security headers, error mapping |
+| `src/scanner.js` | URL/path validation, manifest parsing, npm lookups, `scanRepository` |
+| `src/github.js` | GitHub contents and trees API, ref validation, rate-limit errors |
+| `src/lockfile.js` | `package-lock.json` (v1–v3) installed-version resolution |
+| `src/workspaces.js` | Workspace glob matching |
+| `src/reasons.js` | Reason codes for unsupported dependency specs |
+| `src/npm-cache.js` | Bounded TTL/LRU cache with request deduplication |
+| `src/rate-limiter.js`, `src/client-ip.js` | Per-client rate limiting and proxy-aware client IPs |
+| `src/config.js`, `src/logger.js` | Validated configuration and structured, redacting JSON logs |
+| `test/` | Unit and HTTP integration tests, run without network access via a fake `fetch` (`test/helpers.js`) |
+| `docs/DEPLOYMENT.md` | Docker and standalone deployment, proxies, TLS, CORS, rate limits |
+
+## Development
+
+```sh
+npm run dev     # Restart on file changes
+npm test        # Unit and HTTP integration tests (no network needed)
+npm run check   # Syntax-check every file in src/ and test/
+```
+
+CI runs both commands on Node 22 and 24 for every pull request. See `CONTRIBUTING.md` before opening one.
 
 ## What this version does not do
 
