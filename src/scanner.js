@@ -689,6 +689,15 @@ function normalizeRepositoryInput(input) {
   return { owner: result.owner, repo: result.repo, url: result.url };
 }
 
+const MAX_TRANSITIVE_DEPTH = 5;
+const MAX_TRANSITIVE_PACKAGES = 500;
+
+function clampInt(value, min, max, fallback) {
+  const n = typeof value === 'string' && /^\d+$/.test(value) ? Number(value) : value;
+  if (!Number.isInteger(n)) return fallback;
+  return Math.min(max, Math.max(min, n));
+}
+
 const SECTION_FLAGS = [
   ['dependencies', null],
   ['devDependencies', 'includeDevDependencies'],
@@ -838,6 +847,50 @@ async function scanRepository(repository, options = {}) {
 
   const failed = packages.filter((p) => p.error).length;
 
+  let transitive = null;
+  if (options.transitive) {
+    const maxDepth = clampInt(options.maxDepth, 1, MAX_TRANSITIVE_DEPTH, DEFAULT_MAX_DEPTH);
+    const maxPackages = clampInt(options.maxPackages, 1, MAX_TRANSITIVE_PACKAGES, DEFAULT_MAX_PACKAGES);
+    const lookupOptions = {
+      cache: options.cache,
+      fetchImpl: options.fetchImpl,
+      timeoutMs: options.requestTimeoutMs,
+      maxResponseBytes: options.maxResponseBytes,
+    };
+    const roots = packages.filter((p) => !p.error).map((p) => ({ name: p.name }));
+    // Direct packages count toward the cap so the total stays bounded.
+    const walked = await scanTransitive(roots, {
+      maxDepth,
+      maxPackages: maxPackages + roots.length,
+      getDependencies: async (name) =>
+        (await fetchPackageSummary(name, lookupOptions)).dependencies.filter((dep) =>
+          NPM_NAME_PATTERN.test(dep)
+        ),
+    });
+    const nested = walked.filter((p) => p.depth > 0);
+    const items = await mapWithConcurrency(nested, async (p) => {
+      try {
+        const summary = await fetchPackageSummary(p.name, lookupOptions);
+        return {
+          name: p.name,
+          depth: p.depth,
+          latestVersion: summary.latestVersion,
+          license: summary.license,
+          repositoryUrl: summary.repositoryUrl,
+          maintainers: summary.maintainers,
+        };
+      } catch (err) {
+        return { name: p.name, depth: p.depth, error: err && err.message ? err.message : String(err) };
+      }
+    }, options.concurrency);
+    transitive = {
+      maxDepth,
+      maxPackages,
+      truncated: walked.length >= maxPackages + roots.length,
+      packages: items,
+    };
+  }
+
   return {
     repository: { owner, repo, url, ref: ref || null, manifestPath },
     generatedAt: new Date().toISOString(),
@@ -851,6 +904,7 @@ async function scanRepository(repository, options = {}) {
     },
     packages,
     unsupported,
+    transitive,
   };
 }
 
