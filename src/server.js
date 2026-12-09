@@ -4,7 +4,8 @@ const http = require('http');
 const { URL } = require('url');
 
 const { loadConfig } = require('./config');
-const { createLogger } = require('./logger');
+const { createLogger, requestLogger } = require('./logger');
+const crypto = require('crypto');
 const { scanRepository } = require('./scanner');
 const { RateLimiter } = require('./rate-limiter');
 const { getClientIp } = require('./client-ip');
@@ -79,19 +80,13 @@ function createServer(config, logger) {
     config.rateLimiter = new RateLimiter({ windowMs: config.rateLimitWindowMs, max: config.rateLimitMax });
   }
   const stopPruning = config.rateLimiter.startPruning();
+  const logRequest = requestLogger(logger);
   const server = http.createServer((req, res) => {
     const start = process.hrtime.bigint();
-    const requestId = req.headers['x-request-id'] || generateRequestId();
+    const requestId = resolveRequestId(req.headers['x-request-id']);
 
     res.on('finish', () => {
-      const durationMs = Number(process.hrtime.bigint() - start) / 1e6;
-      logger.info('request', {
-        requestId,
-        method: req.method,
-        path: req.url,
-        status: res.statusCode,
-        durationMs: Math.round(durationMs * 1000) / 1000,
-      });
+      logRequest(req, res, Number(process.hrtime.bigint() - start) / 1e6, requestId);
     });
 
     handleRequest(req, res, config, logger, requestId).catch((err) => {
@@ -334,12 +329,15 @@ function readBody(req, maxBytes) {
   });
 }
 
-function generateRequestId() {
-  return (
-    Date.now().toString(36) +
-    '-' +
-    Math.random().toString(36).slice(2, 10)
-  );
+const REQUEST_ID_PATTERN = /^[A-Za-z0-9._-]{1,128}$/;
+
+/**
+ * Reuse an incoming X-Request-Id only when it is short and plain, so
+ * clients cannot inject arbitrary text into logs or response headers.
+ */
+function resolveRequestId(header) {
+  if (typeof header === 'string' && REQUEST_ID_PATTERN.test(header)) return header;
+  return crypto.randomUUID();
 }
 
 function main() {
@@ -390,4 +388,5 @@ module.exports = {
   scanInputFromQuery,
   scanInputFromBody,
   scanErrorResponse,
+  resolveRequestId,
 };
