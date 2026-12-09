@@ -35,7 +35,7 @@ Because the frontend and API are served from **different origins**, the API must
 ## Prerequisites
 
 - **Docker path:** Docker Engine 20.10+ (or any recent Docker Desktop).
-- **Non-Docker path:** Node.js 18+ and npm.
+- **Non-Docker path:** Node.js 22 or newer. There are no third-party runtime dependencies, so no `npm install` is required.
 - Network access to GitHub's API if you enable authenticated GitHub requests (see `GITHUB_TOKEN`).
 - A domain name and TLS certificate (or a proxy like Caddy that provisions certificates automatically) for production.
 
@@ -79,7 +79,6 @@ docker run -p 3000:3000 \
 Install dependencies and start the service:
 
 ```bash
-npm install
 HOST=0.0.0.0 PORT=3000 npm start
 ```
 
@@ -103,12 +102,19 @@ The following variables are read by the API. They mirror the entries in `.env.ex
 | --- | --- | --- |
 | `HOST` | `127.0.0.1` | Interface the HTTP server binds to. Use `0.0.0.0` in containers or when a reverse proxy on another host/interface must reach it. |
 | `PORT` | `3000` | TCP port the HTTP server listens on. |
-| `GITHUB_TOKEN` | _(unset)_ | Optional GitHub personal access token used to authenticate outbound GitHub API requests. Raises rate limits and enables access to private data where permitted. Leave unset for anonymous access. |
-| `CORS_ORIGINS` | _(unset)_ | Comma-separated list of allowed frontend origins, e.g. `https://app.example.com,https://staging.example.com`. When unset, cross-origin browser requests are rejected. See [CORS Configuration](#cors-configuration). |
-| `TRUST_PROXY` | `false` | Whether to trust `X-Forwarded-*` headers from a reverse proxy. Set to `true` (or a hop count / subnet list, depending on your proxy setup) when running behind nginx, Caddy, or a cloud load balancer. See [Proxy Settings](#proxy-settings). |
+| `GITHUB_TOKEN` | _(unset)_ | Optional server-side token for outbound GitHub API requests. Raises the rate limit from about 60 to 5,000 requests per hour. Use a token limited to public repository reads. |
+| `ALLOWED_ORIGINS` | _(unset)_ | Comma-separated exact frontend origins, e.g. `https://app.example.com,https://staging.example.com`. When unset, no CORS headers are sent. `*` is rejected at startup. See [CORS Configuration](#cors-configuration). |
+| `TRUST_PROXY` | `false` | `true` to take the client IP from the right-most `X-Forwarded-For` entry, i.e. the one your proxy appended. See [Proxy Settings](#proxy-settings). |
 | `RATE_LIMIT_WINDOW_MS` | `60000` | Length of the rate-limit window in milliseconds. |
-| `RATE_LIMIT_MAX` | `100` | Maximum number of requests allowed per client per window. |
-| `RATE_LIMIT_ENABLED` | `true` | Enable or disable rate limiting (`true`/`false`). |
+| `RATE_LIMIT_MAX` | `30` | Maximum scan requests per client per window. |
+| `NPM_CACHE_TTL_MS` | `300000` | Lifetime of cached npm registry metadata. |
+| `NPM_CACHE_MAX_ENTRIES` | `500` | Maximum number of cached npm packages. |
+| `LOG_LEVEL` | `info` | `debug`, `info`, `warn` or `error`. |
+| `REQUEST_TIMEOUT_MS` | `10000` | Timeout for each upstream GitHub or npm request. |
+| `MAX_RESPONSE_BYTES` | `5242880` | Maximum accepted upstream response size. |
+| `LOOKUP_CONCURRENCY` | `6` | Concurrent npm lookups per scan. |
+
+All values are validated at startup. The server exits with a JSON error line naming the invalid variable instead of starting with a bad configuration.
 
 > **Tip:** Keep secrets such as `GITHUB_TOKEN` out of source control. Provide them via your platform's secret manager or an env file that is not committed.
 
@@ -118,10 +124,10 @@ The following variables are read by the API. They mirror the entries in `.env.ex
 
 Since the frontend is served from a **different origin** than the API, browsers will send cross-origin requests that the API must explicitly allow.
 
-Set `CORS_ORIGINS` to the exact origin(s) of your deployed frontend(s), including scheme and (if non-default) port. Origins are comma-separated:
+Set `ALLOWED_ORIGINS` to the exact origin(s) of your deployed frontend(s), including scheme and (if non-default) port. Origins are comma-separated:
 
 ```bash
-CORS_ORIGINS=https://app.example.com,https://staging.example.com
+ALLOWED_ORIGINS=https://app.example.com,https://staging.example.com
 ```
 
 Guidance:
@@ -129,21 +135,21 @@ Guidance:
 - Use the **origin only** (scheme + host + port) — do **not** include a path or trailing slash.
 - `https://app.example.com` and `http://app.example.com` are different origins; list each one you need.
 - For local development, add your dev server origin, e.g. `http://localhost:5173`.
-- If `CORS_ORIGINS` is unset, cross-origin browser requests will be rejected. Same-origin requests (e.g. from `curl` or server-to-server) are unaffected.
-- Avoid wildcards in production; enumerate the exact origins.
+- If `ALLOWED_ORIGINS` is unset, browsers block cross-origin calls because no CORS headers are sent. Same-origin requests (e.g. from `curl` or server-to-server) are unaffected.
+- Wildcards are not supported: `*` is rejected at startup. List the exact origins.
 
 ---
 
 ## Proxy Settings
 
-When the API runs behind a reverse proxy or load balancer, the client's real IP and protocol arrive in forwarded headers (`X-Forwarded-For`, `X-Forwarded-Proto`, `X-Forwarded-Host`). Set `TRUST_PROXY` so the API reads them correctly — this matters for accurate client IPs in rate limiting and for generating correct absolute URLs.
+When the API runs behind a reverse proxy or load balancer, the socket address is the proxy's, so every client would share one rate-limit bucket. Set `TRUST_PROXY=true` so the API reads the client IP from `X-Forwarded-For` instead.
 
 ```bash
 TRUST_PROXY=true
 ```
 
-- Set `TRUST_PROXY=true` when exactly one trusted proxy sits in front of the API (the common case).
-- If your proxy setup has multiple hops, or you want to restrict trust to specific addresses, set `TRUST_PROXY` to a hop count or a comma-separated list of trusted subnets, depending on your platform's conventions.
+- With `TRUST_PROXY=true` the API uses the **right-most** `X-Forwarded-For` entry, which is the address your proxy appended. Entries further left are client-supplied and ignored.
+- This assumes exactly one trusted proxy in front of the API. With several hops, have the outermost proxy overwrite (not append to) `X-Forwarded-For`, or the limit will key on an intermediate proxy.
 - Leave `TRUST_PROXY` unset/`false` when the API is directly exposed to the internet, so clients cannot spoof their IP via forwarded headers.
 
 Make sure your reverse proxy actually sets these headers (see the examples below).
@@ -152,19 +158,18 @@ Make sure your reverse proxy actually sets these headers (see the examples below
 
 ## Rate Limiting
 
-Rate limiting is enabled by default and applies per client (per IP, resolved using the proxy settings above). Configure it with:
+Scan requests (`/api/scan`) are rate limited per client IP, resolved using the proxy settings above. `/healthz` and unknown routes are not limited. Over the limit, the API returns `429` with a `Retry-After` header giving the seconds until the window resets. Limits are kept in memory per process: they reset on restart and are not shared between replicas.
 
 | Variable | Default | Description |
 | --- | --- | --- |
-| `RATE_LIMIT_ENABLED` | `true` | Set to `false` to disable rate limiting entirely. |
 | `RATE_LIMIT_WINDOW_MS` | `60000` | Window length in milliseconds (default: one minute). |
-| `RATE_LIMIT_MAX` | `100` | Max requests per client per window. |
+| `RATE_LIMIT_MAX` | `30` | Max scan requests per client per window. |
 
-Example — allow 300 requests per client per 5 minutes:
+Example — allow 100 scans per client per 5 minutes:
 
 ```bash
 RATE_LIMIT_WINDOW_MS=300000
-RATE_LIMIT_MAX=300
+RATE_LIMIT_MAX=100
 ```
 
 Notes:
