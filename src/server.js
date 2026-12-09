@@ -7,37 +7,34 @@ const { loadConfig } = require('./config');
 const { createLogger } = require('./logger');
 const { scanRepository } = require('./scanner');
 
-const HOST = process.env.HOST || '0.0.0.0';
-const PORT = parseInt(process.env.PORT, 10) || 3000;
-
-function parseAllowedOrigins(raw) {
-  const set = new Set();
-  if (!raw) return set;
-  for (const part of String(raw).split(',')) {
-    const origin = part.trim();
-    if (origin) set.add(origin);
-  }
-  return set;
-}
-
-const ALLOWED_ORIGINS = parseAllowedOrigins(process.env.ALLOWED_ORIGINS);
-
+/**
+ * Headers for a JSON-only API: nothing may be rendered, framed or sniffed.
+ */
 function applySecurityHeaders(res) {
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Referrer-Policy', 'no-referrer');
   res.setHeader('Cache-Control', 'no-store');
+  res.setHeader('Content-Security-Policy', "default-src 'none'; frame-ancestors 'none'");
+  res.setHeader('X-Frame-Options', 'DENY');
+  res.setHeader('Cross-Origin-Resource-Policy', 'same-site');
 }
 
-function applyCorsHeaders(req, res) {
+/**
+ * Send CORS headers only for exactly matching allowed origins. A wildcard is
+ * never sent. Vary: Origin is always set so caches keep responses apart.
+ * @returns {boolean} whether the origin is allowed
+ */
+function applyCorsHeaders(req, res, allowedOrigins) {
+  res.setHeader('Vary', 'Origin');
   const origin = req.headers.origin;
-  if (origin && ALLOWED_ORIGINS.has(origin)) {
-    res.setHeader('Access-Control-Allow-Origin', origin);
-    res.setHeader('Vary', 'Origin');
-    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
-    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
-    return true;
+  if (!origin || !allowedOrigins.has(origin)) {
+    return false;
   }
-  return false;
+  res.setHeader('Access-Control-Allow-Origin', origin);
+  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+  res.setHeader('Access-Control-Max-Age', '600');
+  return true;
 }
 
 // Simple in-memory rate limiter (per client IP).
@@ -141,13 +138,13 @@ async function handleRequest(req, res, config, logger, requestId) {
   applySecurityHeaders(res);
 
   if (req.method === 'OPTIONS') {
-    applyCorsHeaders(req, res);
+    applyCorsHeaders(req, res, config.allowedOrigins);
     res.statusCode = 204;
     res.end();
     return;
   }
 
-  applyCorsHeaders(req, res);
+  applyCorsHeaders(req, res, config.allowedOrigins);
 
   let parsed;
   try {
@@ -302,6 +299,6 @@ module.exports = {
   handleRequest,
   main,
   server: createServer,
-  parseAllowedOrigins,
-  ALLOWED_ORIGINS,
+  applyCorsHeaders,
+  applySecurityHeaders,
 };
