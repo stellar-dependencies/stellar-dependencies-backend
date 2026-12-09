@@ -202,3 +202,24 @@ test('summarizeMetadata extracts version, license, repository and maintainer nam
     latestVersion: null, license: null, repositoryUrl: null, maintainers: [], dependencies: [],
   });
 });
+
+test('fetchPackageSummary queries the registry once per cached package', async () => {
+  const { fetchPackageSummary, registryLatestUrl } = require('../src/scanner');
+  const { TtlCache } = require('../src/npm-cache');
+  const { fakeFetch, jsonResponse } = require('./helpers');
+
+  assert.strictEqual(registryLatestUrl('@types/node'), 'https://registry.npmjs.org/@types%2Fnode/latest');
+  assert.throws(() => registryLatestUrl('../evil'), /Invalid npm package name/);
+
+  const fetchImpl = fakeFetch([
+    ['/lodash/latest', jsonResponse(200, { version: '4.17.21', license: 'MIT' })],
+  ]);
+  const cache = new TtlCache({ ttlMs: 60000, maxEntries: 10 });
+  const first = await fetchPackageSummary('lodash', { cache, fetchImpl });
+  const second = await fetchPackageSummary('lodash', { cache, fetchImpl });
+  assert.strictEqual(first.latestVersion, '4.17.21');
+  assert.strictEqual(second, first);
+  assert.strictEqual(fetchImpl.calls.length, 1);
+
+  await assert.rejects(fetchPackageSummary('missing', { fetchImpl }), /not found on npm/);
+});

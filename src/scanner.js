@@ -198,7 +198,8 @@ async function fetchWithLimits(urlString, options = {}) {
   const timer = setTimeout(() => controller.abort(), timeoutMs);
 
   try {
-    const response = await fetch(urlString, {
+    const doFetch = options.fetchImpl || globalThis.fetch;
+    const response = await doFetch(urlString, {
       ...options.fetchOptions,
       signal: controller.signal,
     });
@@ -611,6 +612,54 @@ function summarizeMetadata(metadata) {
   };
 }
 
+/**
+ * Build the registry URL for a package's latest version document.
+ * Scoped names keep the "@" and encode the "/" as the registry expects.
+ * @param {string} name
+ */
+function registryLatestUrl(name) {
+  if (!NPM_NAME_PATTERN.test(name)) {
+    throw new Error(`Invalid npm package name: ${name}`);
+  }
+  return buildUpstreamUrl('registry.npmjs.org', `/${name.replace('/', '%2F')}/latest`);
+}
+
+/**
+ * Fetch and summarize a package's latest npm metadata, through the cache
+ * when one is given.
+ *
+ * @param {string} name
+ * @param {object} [options]
+ * @param {import('./npm-cache').TtlCache} [options.cache]
+ * @param {Function} [options.fetchImpl]
+ * @param {number} [options.timeoutMs]
+ * @param {number} [options.maxResponseBytes]
+ */
+async function fetchPackageSummary(name, options = {}) {
+  const load = async () => {
+    const response = await fetchWithLimits(registryLatestUrl(name), {
+      fetchImpl: options.fetchImpl,
+      timeoutMs: options.timeoutMs,
+      maxResponseBytes: options.maxResponseBytes,
+      fetchOptions: { headers: { accept: 'application/json', 'user-agent': 'dependency-lens' } },
+    });
+    if (response.status === 404) {
+      throw new Error(`Package ${name} was not found on npm`);
+    }
+    if (response.status < 200 || response.status >= 300) {
+      throw new Error(`npm registry responded with status ${response.status} for ${name}`);
+    }
+    let metadata;
+    try {
+      metadata = JSON.parse(response.body);
+    } catch (err) {
+      throw new Error(`npm registry returned invalid JSON for ${name}`);
+    }
+    return summarizeMetadata(metadata);
+  };
+  return options.cache ? options.cache.getOrLoad(name, load) : load();
+}
+
 module.exports = {
   ALLOWED_HOSTS,
   GITHUB_HOST,
@@ -638,4 +687,6 @@ module.exports = {
   classifySpec,
   normalizeGithubRepository,
   summarizeMetadata,
+  registryLatestUrl,
+  fetchPackageSummary,
 };
