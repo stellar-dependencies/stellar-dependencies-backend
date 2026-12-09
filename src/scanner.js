@@ -560,6 +560,57 @@ function classifySpec(name, spec) {
   return { supported: false, reason: classifyReason(value) };
 }
 
+/**
+ * Map a package.json "repository" field to a canonical GitHub URL, or null
+ * when it does not point at GitHub. Handles strings ("github:o/r", "o/r",
+ * "git+https://github.com/o/r.git", "git@github.com:o/r.git") and
+ * { url } objects. The result is publisher-reported: a lead, not proof of
+ * ownership.
+ *
+ * @param {unknown} repository
+ * @returns {string|null}
+ */
+function normalizeGithubRepository(repository) {
+  const raw = repository && typeof repository === 'object' ? repository.url : repository;
+  if (typeof raw !== 'string') return null;
+  const value = raw.trim();
+
+  let match = /^(?:github:)?([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+?)(?:\.git)?(?:#.*)?$/.exec(value);
+  if (!match || /:/.test(value.replace(/^github:/, ''))) {
+    match = /^(?:git\+)?(?:https?|ssh|git):\/\/(?:[^@/]+@)?github\.com\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+?)(?:\.git)?\/?(?:#.*)?$/i.exec(value)
+      || /^git@github\.com:([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+?)(?:\.git)?$/i.exec(value);
+  }
+  if (!match) return null;
+  return `https://github.com/${match[1]}/${match[2]}`;
+}
+
+/**
+ * Reduce npm registry metadata for a version document to the fields the
+ * report needs. Maintainer emails are deliberately dropped.
+ *
+ * @param {object} metadata Registry document for one version.
+ */
+function summarizeMetadata(metadata) {
+  const doc = metadata && typeof metadata === 'object' ? metadata : {};
+  let license = null;
+  if (typeof doc.license === 'string') license = doc.license;
+  else if (doc.license && typeof doc.license.type === 'string') license = doc.license.type;
+
+  const maintainers = Array.isArray(doc.maintainers)
+    ? doc.maintainers
+        .map((m) => (m && typeof m.name === 'string' ? m.name : typeof m === 'string' ? m.split(' <')[0] : null))
+        .filter(Boolean)
+    : [];
+
+  return {
+    latestVersion: typeof doc.version === 'string' ? doc.version : null,
+    license,
+    repositoryUrl: normalizeGithubRepository(doc.repository),
+    maintainers,
+    dependencies: extractDependencies(doc),
+  };
+}
+
 module.exports = {
   ALLOWED_HOSTS,
   GITHUB_HOST,
@@ -585,4 +636,6 @@ module.exports = {
   parseManifest,
   buildReport,
   classifySpec,
+  normalizeGithubRepository,
+  summarizeMetadata,
 };

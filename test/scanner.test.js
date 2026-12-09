@@ -159,3 +159,46 @@ test('classifySpec separates registry specs from unsupported ones', () => {
   assert.deepStrictEqual(classifySpec('a', 'https://x.test/a.tgz'), { supported: false, reason: 'unknown' });
   assert.deepStrictEqual(classifySpec('Bad Name', '1.0.0'), { supported: false, reason: 'unknown' });
 });
+
+test('normalizeGithubRepository maps common repository forms', () => {
+  const { normalizeGithubRepository } = require('../src/scanner');
+  const expected = 'https://github.com/o/r';
+  for (const input of [
+    'o/r',
+    'github:o/r',
+    'git+https://github.com/o/r.git',
+    'https://github.com/o/r',
+    'git://github.com/o/r.git',
+    'git+ssh://git@github.com/o/r.git',
+    'git@github.com:o/r.git',
+    { type: 'git', url: 'https://github.com/o/r.git' },
+  ]) {
+    assert.strictEqual(normalizeGithubRepository(input), expected, JSON.stringify(input));
+  }
+  assert.strictEqual(normalizeGithubRepository('https://gitlab.com/o/r'), null);
+  assert.strictEqual(normalizeGithubRepository('gitlab:o/r'), null);
+  assert.strictEqual(normalizeGithubRepository(undefined), null);
+});
+
+test('summarizeMetadata extracts version, license, repository and maintainer names', () => {
+  const { summarizeMetadata } = require('../src/scanner');
+  assert.deepStrictEqual(
+    summarizeMetadata({
+      version: '4.17.21',
+      license: { type: 'MIT' },
+      repository: { url: 'git+https://github.com/lodash/lodash.git' },
+      maintainers: [{ name: 'jdalton', email: 'secret@example.com' }],
+      dependencies: { a: '^1' },
+    }),
+    {
+      latestVersion: '4.17.21',
+      license: 'MIT',
+      repositoryUrl: 'https://github.com/lodash/lodash',
+      maintainers: ['jdalton'],
+      dependencies: ['a'],
+    }
+  );
+  assert.deepStrictEqual(summarizeMetadata(null), {
+    latestVersion: null, license: null, repositoryUrl: null, maintainers: [], dependencies: [],
+  });
+});
