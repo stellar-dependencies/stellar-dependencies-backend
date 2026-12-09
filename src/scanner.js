@@ -7,6 +7,7 @@ const { DEFAULTS } = require('./config');
 const { classifyReason } = require('./reasons');
 const github = require('./github');
 const { fetchInstalledVersions } = require('./lockfile');
+const { getWorkspacePatterns, matchWorkspaceManifests } = require('./workspaces');
 
 const DEFAULT_MAX_DEPTH = 3;
 const DEFAULT_MAX_PACKAGES = 100;
@@ -751,16 +752,49 @@ async function scanRepository(repository, options = {}) {
     throw new ScanInputError(`${manifestPath}: ${err.message}`);
   }
 
-  // Collect entries for the requested sections, deduplicated by name with
-  // the first (most important) section winning.
+  const manifests = [{ path: manifestPath, parsed }];
+  let workspaces = null;
+  if (manifestPath === 'package.json') {
+    const rootJson = JSON.parse(manifestFile.content);
+    const patterns = getWorkspacePatterns(rootJson);
+    if (patterns.length > 0) {
+      const tree = await github.fetchTreePaths(ghOptions);
+      const matched = matchWorkspaceManifests(tree.paths, patterns, {
+        maxManifests: options.maxWorkspaceManifests,
+      });
+      const loaded = await mapWithConcurrency(matched.manifests, async (path) => {
+        try {
+          const file = await github.fetchFileContents({ ...ghOptions, path });
+          return { path, parsed: parseManifest(file.content) };
+        } catch (err) {
+          if (err && err.code === 'GITHUB_RATE_LIMIT') throw err;
+          return { path, error: err && err.message ? err.message : String(err) };
+        }
+      }, options.concurrency);
+      for (const item of loaded) {
+        if (item.parsed) manifests.push(item);
+      }
+      workspaces = {
+        patterns,
+        manifests: loaded.filter((m) => m.parsed).map((m) => m.path),
+        failed: loaded.filter((m) => m.error).map((m) => ({ path: m.path, error: m.error })),
+        truncated: matched.truncated || tree.truncated,
+      };
+    }
+  }
+
+  // Collect entries across all scanned manifests for the requested sections,
+  // deduplicated by name; the first manifest and section to list a package wins.
   const entries = [];
   const seen = new Set();
-  for (const [section, flag] of SECTION_FLAGS) {
-    if (flag && !options[flag]) continue;
-    for (const [name, spec] of Object.entries(parsed[section])) {
-      if (seen.has(name)) continue;
-      seen.add(name);
-      entries.push({ name, spec, type: section });
+  for (const manifest of manifests) {
+    for (const [section, flag] of SECTION_FLAGS) {
+      if (flag && !options[flag]) continue;
+      for (const [name, spec] of Object.entries(manifest.parsed[section])) {
+        if (seen.has(name)) continue;
+        seen.add(name);
+        entries.push({ name, spec, type: section });
+      }
     }
   }
 
@@ -808,6 +842,7 @@ async function scanRepository(repository, options = {}) {
     repository: { owner, repo, url, ref: ref || null, manifestPath },
     generatedAt: new Date().toISOString(),
     lockfileFound: installed !== null,
+    workspaces,
     summary: {
       total: entries.length,
       resolved: packages.length - failed,
