@@ -467,6 +467,70 @@ function scanManifest(manifestOrPath) {
   };
 }
 
+function pickDependencyMap(value) {
+  const out = {};
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return out;
+  for (const [name, spec] of Object.entries(value)) {
+    if (typeof name === 'string' && name.length > 0 && typeof spec === 'string') {
+      out[name] = spec;
+    }
+  }
+  return out;
+}
+
+/**
+ * Parse a package.json object (or JSON string) into separate dependency maps.
+ * Runtime and optional dependencies are merged into `dependencies`; dev and
+ * peer dependencies are always kept apart so they can be reported only when
+ * the caller opts in.
+ *
+ * @param {object|string} input
+ * @returns {{name: string|null, version: string|null, dependencies: object,
+ *   devDependencies: object, peerDependencies: object}}
+ */
+function parseManifest(input) {
+  let manifest = input;
+  if (typeof input === 'string') {
+    try {
+      manifest = JSON.parse(input);
+    } catch (err) {
+      throw new Error('Manifest is not valid JSON');
+    }
+  }
+  if (!manifest || typeof manifest !== 'object' || Array.isArray(manifest)) {
+    throw new Error('Manifest must be a JSON object');
+  }
+
+  return {
+    name: typeof manifest.name === 'string' ? manifest.name : null,
+    version: typeof manifest.version === 'string' ? manifest.version : null,
+    dependencies: {
+      ...pickDependencyMap(manifest.dependencies),
+      ...pickDependencyMap(manifest.optionalDependencies),
+    },
+    devDependencies: pickDependencyMap(manifest.devDependencies),
+    peerDependencies: pickDependencyMap(manifest.peerDependencies),
+  };
+}
+
+/**
+ * Select the dependency sections that belong in a report. Peer and dev
+ * dependencies are opt-in and are omitted (not empty) when not requested.
+ *
+ * @param {ReturnType<typeof parseManifest>} parsed
+ * @param {{includePeerDependencies?: boolean, includeDevDependencies?: boolean}} [options]
+ */
+function buildReport(parsed, options = {}) {
+  const report = { dependencies: { ...(parsed && parsed.dependencies) } };
+  if (options.includeDevDependencies) {
+    report.devDependencies = { ...(parsed && parsed.devDependencies) };
+  }
+  if (options.includePeerDependencies) {
+    report.peerDependencies = { ...(parsed && parsed.peerDependencies) };
+  }
+  return report;
+}
+
 module.exports = {
   ALLOWED_HOSTS,
   GITHUB_HOST,
@@ -489,4 +553,6 @@ module.exports = {
   collectDirectDependencies,
   collectPeerDependencies,
   scanManifest,
+  parseManifest,
+  buildReport,
 };
