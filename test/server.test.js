@@ -43,3 +43,41 @@ test('CORS headers are sent only to allowed origins', async () => {
     assert.match(denied.headers.get('content-security-policy'), /default-src 'none'/);
   });
 });
+
+test('GET and POST /api/scan return a report', async () => {
+  await withServer({}, upstream(), async (base) => {
+    const res = await fetch(`${base}/api/scan?repo=acme/app&ref=main`);
+    assert.strictEqual(res.status, 200);
+    const report = await res.json();
+    assert.strictEqual(report.repository.ref, 'main');
+    assert.strictEqual(report.packages[0].latestVersion, '4.17.21');
+    assert.ok(res.headers.get('x-request-id'));
+
+    const post = await fetch(`${base}/api/scan`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ repository: 'https://github.com/acme/app' }),
+    });
+    assert.strictEqual(post.status, 200);
+    assert.strictEqual((await post.json()).repository.owner, 'acme');
+  });
+});
+
+test('/api/scan maps bad input to 4xx errors', async () => {
+  await withServer({}, upstream(), async (base) => {
+    const cases = [
+      [fetch(`${base}/api/scan`), 400, 'missing_repository'],
+      [fetch(`${base}/api/scan?repo=https://gitlab.com/a/b`), 400, 'invalid_input'],
+      [fetch(`${base}/api/scan?repo=acme/app&path=../x/package.json`), 400, 'invalid_input'],
+      [fetch(`${base}/api/scan?repo=acme/app&path=nope/package.json`), 404, 'manifest_not_found'],
+      [fetch(`${base}/api/scan`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{' }), 400, 'invalid_json'],
+      [fetch(`${base}/api/scan`, { method: 'POST', headers: { 'Content-Type': 'text/plain' }, body: '{}' }), 415, 'unsupported_media_type'],
+      [fetch(`${base}/api/scan`, { method: 'DELETE' }), 405, 'method_not_allowed'],
+    ];
+    for (const [pending, status, error] of cases) {
+      const res = await pending;
+      assert.strictEqual(res.status, status, error);
+      assert.strictEqual((await res.json()).error, error);
+    }
+  });
+});
