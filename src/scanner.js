@@ -24,77 +24,103 @@ function isAllowedHost(hostname) {
   return ALLOWED_HOSTS.includes(hostname);
 }
 
+const NAME_PATTERN = /^[A-Za-z0-9_.-]+$/;
+const UNSAFE_CHARS = /[\s\u0000-\u001f\u007f%\\]/;
+
 /**
- * Validate a repository URL. Only GitHub repository URLs are accepted.
- * Rejects non-GitHub hosts, userinfo, explicit ports, encoded characters
- * and trailing-slash variants.
+ * Validate a GitHub repository URL without throwing.
  *
- * Returns { owner, repo } on success, throws on invalid input.
+ * The raw string is checked before any URL parsing, because WHATWG URL
+ * parsing silently normalizes default ports (":443"), dot segments ("/../")
+ * and host case, which would let unsafe input through. Accepted forms:
+ *
+ *   https://github.com/owner/repo
+ *   https://github.com/owner/repo.git
+ *   https://github.com/owner/repo/            (one trailing slash)
+ *   https://github.com/owner/repo/tree/<ref>  (and /blob/<ref>/<path>)
+ *
+ * Userinfo, ports, other hosts, query strings, fragments, percent-encoding,
+ * whitespace, control characters and empty or dot segments are rejected.
+ *
+ * @param {unknown} input
+ * @returns {{ok: true, host: string, owner: string, repo: string, url: string}
+ *   | {ok: false, error: string}}
+ */
+function validateRepositoryUrl(input) {
+  const fail = (error) => ({ ok: false, error });
+
+  if (typeof input !== 'string' || input.length === 0) {
+    return fail('Repository URL must be a non-empty string');
+  }
+  if (input.length > 2048) {
+    return fail('Repository URL is too long');
+  }
+  if (UNSAFE_CHARS.test(input)) {
+    return fail('Repository URL must not contain whitespace, control or encoded characters');
+  }
+
+  const match = /^([A-Za-z][A-Za-z0-9+.-]*):\/\/([^/?#]*)([^?#]*)$/.exec(input);
+  if (!match) {
+    return fail('Repository URL must be of the form https://github.com/owner/repo');
+  }
+
+  const [, scheme, authority, rawPath] = match;
+  if (scheme.toLowerCase() !== 'https') {
+    return fail('Repository URL must use https');
+  }
+  if (authority.includes('@')) {
+    return fail('Repository URL must not contain userinfo');
+  }
+  if (authority.includes(':')) {
+    return fail('Repository URL must not specify a port');
+  }
+  const host = authority.toLowerCase();
+  if (host !== GITHUB_HOST) {
+    return fail('Repository URL must point to github.com');
+  }
+
+  // Allow exactly one trailing slash, then require non-empty, non-dot segments.
+  const path = rawPath.endsWith('/') ? rawPath.slice(0, -1) : rawPath;
+  const segments = path.split('/').slice(1);
+  if (segments.length < 2) {
+    return fail('Repository URL must include an owner and a repository name');
+  }
+  for (const segment of segments) {
+    if (segment === '' || segment === '.' || segment === '..') {
+      return fail('Repository URL must not contain empty, "." or ".." segments');
+    }
+  }
+
+  const owner = segments[0];
+  const repo = segments[1].replace(/\.git$/i, '');
+  if (!NAME_PATTERN.test(owner) || owner.startsWith('.')) {
+    return fail('Repository owner contains invalid characters');
+  }
+  if (!repo || !NAME_PATTERN.test(repo) || repo.startsWith('.')) {
+    return fail('Repository name contains invalid characters');
+  }
+
+  if (segments.length > 2) {
+    const kind = segments[2];
+    if (segments[1] !== repo || (kind !== 'tree' && kind !== 'blob') || segments.length < 4) {
+      return fail('Repository URL must be of the form https://github.com/owner/repo');
+    }
+  }
+
+  return { ok: true, host, owner, repo, url: `https://${host}/${owner}/${repo}` };
+}
+
+/**
+ * Throwing wrapper around validateRepositoryUrl.
+ * @param {string} input
+ * @returns {{owner: string, repo: string}}
  */
 function parseRepositoryUrl(input) {
-  if (typeof input !== 'string' || input.length === 0) {
-    throw new Error('Repository URL must be a non-empty string');
+  const result = validateRepositoryUrl(input);
+  if (!result.ok) {
+    throw new Error(result.error);
   }
-
-  // Reject any percent-encoding outright.
-  if (/%[0-9a-fA-F]{2}/.test(input)) {
-    throw new Error('Repository URL must not contain encoded characters');
-  }
-
-  // Reject trailing slashes (including multiple).
-  if (/\/+$/.test(input)) {
-    throw new Error('Repository URL must not have a trailing slash');
-  }
-
-  let url;
-  try {
-    url = new URL(input);
-  } catch (err) {
-    throw new Error('Repository URL is not a valid URL');
-  }
-
-  if (url.protocol !== 'https:') {
-    throw new Error('Repository URL must use https');
-  }
-
-  // Reject userinfo (user:pass@host).
-  if (url.username !== '' || url.password !== '') {
-    throw new Error('Repository URL must not contain userinfo');
-  }
-
-  // Reject explicit ports.
-  if (url.port !== '') {
-    throw new Error('Repository URL must not specify a port');
-  }
-
-  // Only GitHub hosts are allowed for repository URLs.
-  if (url.hostname !== GITHUB_HOST) {
-    throw new Error('Repository URL must point to github.com');
-  }
-
-  if (!isAllowedHost(url.hostname)) {
-    throw new Error('Repository URL host is not allowed');
-  }
-
-  // Expect exactly /owner/repo.
-  const segments = url.pathname.split('/').filter((s) => s.length > 0);
-  if (segments.length !== 2) {
-    throw new Error('Repository URL must be of the form https://github.com/owner/repo');
-  }
-
-  const [owner, repo] = segments;
-
-  if (!/^[A-Za-z0-9_.-]+$/.test(owner)) {
-    throw new Error('Repository owner contains invalid characters');
-  }
-  if (!/^[A-Za-z0-9_.-]+$/.test(repo)) {
-    throw new Error('Repository name contains invalid characters');
-  }
-  if (owner === '.' || owner === '..' || repo === '.' || repo === '..') {
-    throw new Error('Repository URL contains invalid path segments');
-  }
-
-  return { owner, repo };
+  return { owner: result.owner, repo: result.repo };
 }
 
 /**
@@ -438,6 +464,7 @@ module.exports = {
   ALLOWED_HOSTS,
   GITHUB_HOST,
   isAllowedHost,
+  validateRepositoryUrl,
   parseRepositoryUrl,
   validateManifestPath,
   buildUpstreamUrl,
