@@ -57,9 +57,9 @@ All values are validated at startup. On an invalid value the server exits with a
 
 ### Rate limiting
 
-Scan endpoints are rate limited in memory per client IP. Clients exceeding the limit receive `429 Too Many Requests` with a `Retry-After` header (seconds until the window resets). Limits are per process; restarting the server resets them.
+Scan endpoints are rate limited in memory per client IP; `/healthz` and unknown routes are not. Clients exceeding the limit receive `429 Too Many Requests` with a `Retry-After` header (seconds until the window resets) and `RateLimit-Limit`/`RateLimit-Remaining` headers. Limits are per process: restarting the server resets them, and replicas do not share them.
 
-Client IPs come from the socket address by default. Set `TRUST_PROXY=true` only when the server sits behind a reverse proxy you control that sets `X-Forwarded-For`; otherwise clients can spoof the header and evade the limit.
+Client IPs come from the socket address by default. Set `TRUST_PROXY=true` only when the server sits behind a reverse proxy you control that sets `X-Forwarded-For`; the server then uses the right-most entry, which your proxy appended. Without a trusted proxy, clients could spoof the header and evade the limit.
 
 ### npm registry cache
 
@@ -77,7 +77,7 @@ npm run check   # JavaScript syntax checks
 - Optional relative manifest path, such as packages/web/package.json.
 - Optional `ref` parameter to scan a specific branch, tag or commit instead of the default branch.
 - Automatic workspace traversal: when the root `package.json` declares `workspaces`, their manifests are discovered and scanned too.
-- Direct runtime and optional dependencies; development dependencies opt in.
+- Direct runtime and optional dependencies; development and peer dependencies opt in and are reported with their `type`.
 - Configurable concurrent npm lookups, individual lookup failure reporting, request timeouts and response size limits.
 - Bounded in-memory npm registry cache with configurable TTL and size.
 - Per-client rate limiting on scan endpoints with `429` and `Retry-After`.
@@ -204,6 +204,17 @@ Dependency specifications that cannot be resolved to an npm package are reported
 
 Unauthenticated GitHub API requests hit rate limits quickly. When GitHub responds with `403` or `429` and rate-limit headers, DependencyLens returns an error that includes the reset time and reminds you to set `GITHUB_TOKEN`. Requests are not retried automatically, so a rate-limited scan fails fast instead of causing a retry storm. Set a server-side `GITHUB_TOKEN` (limited to public repository reads) to raise the limit.
 
+## Security model
+
+- **Fixed upstreams.** The server only ever contacts `api.github.com` and `registry.npmjs.org`. Repository URLs must be `https://github.com/owner/name`; userinfo, ports, other hosts, encoded characters, `..` segments, query strings and fragments are rejected before any request is made.
+- **Bounded work.** Every upstream request has a timeout and a response size cap. npm lookups run with bounded concurrency. Workspace manifests, transitive depth and transitive package count are all capped.
+- **Fail fast on GitHub limits.** GitHub rate-limit responses are never retried automatically.
+- **No secrets in logs.** Request logs record only request id, method, path (query string removed), status and duration. Keys that look like tokens, secrets, passwords or cookies are redacted, and `Authorization` headers are dropped.
+- **API-only headers.** Responses send `Content-Security-Policy: default-src 'none'; frame-ancestors 'none'`, `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer` and `Cache-Control: no-store`.
+- **Strict CORS.** Only exact origins in `ALLOWED_ORIGINS` receive CORS headers, and only for `GET`, `POST` and `OPTIONS`. `POST` requires `application/json`, so a plain cross-site form cannot trigger a scan.
+
+Report vulnerabilities privately as described in `SECURITY.md`.
+
 ## Project structure
 
 - `src/`: HTTP API, GitHub/npm scanner and validation.
@@ -212,7 +223,7 @@ Unauthenticated GitHub API requests hit rate limits quickly. When GitHub respond
 
 ## What this version does not do
 
-It does not scan peer dependencies, verify repository ownership, calculate funding need, check Drips claim status, create Drip Lists, connect wallets or send funds. npm aliases, workspace links, local paths and Git dependency specifications are marked unsupported and carry a reason code (see above). Unknown metadata stays unknown; no funding statistics are fabricated.
+It does not verify repository ownership, calculate funding need, check Drips claim status, create Drip Lists, connect wallets or send funds. npm aliases, workspace links, local paths and Git dependency specifications are marked unsupported and carry a reason code (see above). Unknown metadata stays unknown; no funding statistics are fabricated.
 
 Installed versions are resolved from `package-lock.json` only when present; without a lockfile the report marks the installed version as `unknown`. Transitive dependency scanning is opt-in and bounded by depth and total-package caps.
 
