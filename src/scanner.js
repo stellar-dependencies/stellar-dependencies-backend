@@ -5,6 +5,8 @@ const path = require('path');
 
 const { DEFAULTS } = require('./config');
 const { classifyReason } = require('./reasons');
+const github = require('./github');
+const { fetchInstalledVersions } = require('./lockfile');
 
 const DEFAULT_MAX_DEPTH = 3;
 const DEFAULT_MAX_PACKAGES = 100;
@@ -660,6 +662,163 @@ async function fetchPackageSummary(name, options = {}) {
   return options.cache ? options.cache.getOrLoad(name, load) : load();
 }
 
+/**
+ * Error for invalid scan input; the server maps it to HTTP 400.
+ */
+class ScanInputError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = 'ScanInputError';
+    this.code = 'INVALID_INPUT';
+  }
+}
+
+/**
+ * Accept "owner/repo" shorthand as well as full GitHub URLs.
+ * @param {unknown} input
+ * @returns {{owner: string, repo: string, url: string}}
+ */
+function normalizeRepositoryInput(input) {
+  let candidate = input;
+  if (typeof input === 'string' && /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(input)) {
+    candidate = `https://github.com/${input}`;
+  }
+  const result = validateRepositoryUrl(candidate);
+  if (!result.ok) throw new ScanInputError(result.error);
+  return { owner: result.owner, repo: result.repo, url: result.url };
+}
+
+const SECTION_FLAGS = [
+  ['dependencies', null],
+  ['devDependencies', 'includeDevDependencies'],
+  ['peerDependencies', 'includePeerDependencies'],
+];
+
+/**
+ * Scan a GitHub repository's package.json and build the JSON report.
+ *
+ * @param {string} repository GitHub URL or "owner/repo".
+ * @param {object} [options]
+ * @param {string} [options.manifestPath='package.json']
+ * @param {string} [options.ref] Branch, tag or commit; default branch if omitted.
+ * @param {boolean} [options.includeDevDependencies=false]
+ * @param {boolean} [options.includePeerDependencies=false]
+ * @param {boolean} [options.resolveLockfile=true]
+ * @param {string|null} [options.token] GitHub token.
+ * @param {number} [options.concurrency] Concurrent npm lookups.
+ * @param {number} [options.requestTimeoutMs]
+ * @param {number} [options.maxResponseBytes]
+ * @param {import('./npm-cache').TtlCache} [options.cache]
+ * @param {Function} [options.fetchImpl] Injectable fetch for tests.
+ */
+async function scanRepository(repository, options = {}) {
+  const { owner, repo, url } = normalizeRepositoryInput(repository);
+
+  const manifestPath = options.manifestPath == null || options.manifestPath === ''
+    ? 'package.json'
+    : options.manifestPath;
+  const pathCheck = validateManifestPath(manifestPath);
+  if (!pathCheck.ok) throw new ScanInputError(pathCheck.error);
+  if (!/(^|\/)package\.json$/.test(manifestPath)) {
+    throw new ScanInputError('Manifest path must point to a package.json file');
+  }
+
+  let ref;
+  try {
+    ref = github.validateRef(options.ref);
+  } catch (err) {
+    throw new ScanInputError(err.message);
+  }
+
+  const ghOptions = { owner, repo, ref, token: options.token, fetchImpl: options.fetchImpl };
+
+  let manifestFile;
+  try {
+    manifestFile = await github.fetchFileContents({ ...ghOptions, path: manifestPath });
+  } catch (err) {
+    if (err && err.status === 404) {
+      const notFound = new Error(`No ${manifestPath} found in ${owner}/${repo}${ref ? ` at ${ref}` : ''}`);
+      notFound.code = 'MANIFEST_NOT_FOUND';
+      throw notFound;
+    }
+    throw err;
+  }
+
+  let parsed;
+  try {
+    parsed = parseManifest(manifestFile.content);
+  } catch (err) {
+    throw new ScanInputError(`${manifestPath}: ${err.message}`);
+  }
+
+  // Collect entries for the requested sections, deduplicated by name with
+  // the first (most important) section winning.
+  const entries = [];
+  const seen = new Set();
+  for (const [section, flag] of SECTION_FLAGS) {
+    if (flag && !options[flag]) continue;
+    for (const [name, spec] of Object.entries(parsed[section])) {
+      if (seen.has(name)) continue;
+      seen.add(name);
+      entries.push({ name, spec, type: section });
+    }
+  }
+
+  const unsupported = [];
+  const lookups = [];
+  for (const entry of entries) {
+    const verdict = classifySpec(entry.name, entry.spec);
+    if (verdict.supported) lookups.push(entry);
+    else unsupported.push({ ...entry, reason: verdict.reason });
+  }
+
+  const installed = options.resolveLockfile === false
+    ? null
+    : await fetchInstalledVersions({ ...ghOptions, manifestPath });
+
+  const packages = await mapWithConcurrency(lookups, async (entry) => {
+    const base = {
+      name: entry.name,
+      spec: entry.spec,
+      type: entry.type,
+      installedVersion: (installed && installed[entry.name]) || 'unknown',
+    };
+    try {
+      const summary = await fetchPackageSummary(entry.name, {
+        cache: options.cache,
+        fetchImpl: options.fetchImpl,
+        timeoutMs: options.requestTimeoutMs,
+        maxResponseBytes: options.maxResponseBytes,
+      });
+      return {
+        ...base,
+        latestVersion: summary.latestVersion,
+        license: summary.license,
+        repositoryUrl: summary.repositoryUrl,
+        maintainers: summary.maintainers,
+      };
+    } catch (err) {
+      return { ...base, error: err && err.message ? err.message : String(err) };
+    }
+  }, options.concurrency);
+
+  const failed = packages.filter((p) => p.error).length;
+
+  return {
+    repository: { owner, repo, url, ref: ref || null, manifestPath },
+    generatedAt: new Date().toISOString(),
+    lockfileFound: installed !== null,
+    summary: {
+      total: entries.length,
+      resolved: packages.length - failed,
+      failed,
+      unsupported: unsupported.length,
+    },
+    packages,
+    unsupported,
+  };
+}
+
 module.exports = {
   ALLOWED_HOSTS,
   GITHUB_HOST,
@@ -689,4 +848,7 @@ module.exports = {
   summarizeMetadata,
   registryLatestUrl,
   fetchPackageSummary,
+  ScanInputError,
+  normalizeRepositoryInput,
+  scanRepository,
 };
